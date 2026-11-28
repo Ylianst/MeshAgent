@@ -1681,6 +1681,7 @@ void kvm_relay_readSink(ILibProcessPipe_Pipe sender, char *buffer, size_t buffer
 #define KVM_AUTORECOVER_RESET_MS   30000	// a child that ran at least this long was healthy: reset the burst
 #define KVM_FORK_RETRY_DELAY_MS     2000
 #define KVM_FORK_RETRY_MAX          10
+#define KVM_AUTORECOVER_NESTED_RETRY_MS 250
 
 static uint64_t g_lastKvmForkMs = 0;		// monotonic ms when the current child was forked
 static int g_kvmForkRetryCount = 0;
@@ -1762,11 +1763,23 @@ static int kvm_relay_should_autorecover(void)
 	return 1;
 }
 
+// The recovery looks up the session with consoleUid() and friends, which wait on helper processes with
+// waitExit(). Timers also fire inside another caller's waitExit(), where those waits cannot nest, so every
+// lookup would throw and the child would come back as root with no display and without the picked session.
+static int kvm_relay_deferWhileNested(void *sender, ILibLifeTime_OnCallback sink)
+{
+	void *chain = ((void**)ILibMemory_Extra(sender))[2];
+	if (ILibChain_GetContinuationState(chain) != ILibChain_ContinuationState_CONTINUE) { return 0; }
+	ILibLifeTime_AddEx(ILibGetBaseTimer(chain), sender, KVM_AUTORECOVER_NESTED_RETRY_MS, sink, NULL);
+	return 1;
+}
+
 // Deferred off the broken-pipe callback (so we don't re-enter pipe teardown) to perform the recovery.
 static void kvm_relay_autoRecoverSink(void *sender)
 {
 	if (!ILibMemory_CanaryOK(sender)) { return; }	// pipe freed (deliberate teardown) before the timer fired
 	if (g_shutdown || g_slavekvm != 0) { return; }	// shutting down, or a child is already running again
+	if (kvm_relay_deferWhileNested(sender, kvm_relay_autoRecoverSink)) { return; }
 	ILibDuktape_MeshAgent_RemoteDesktop_KvmAutoRecover(((void**)ILibMemory_Extra(sender))[1]);
 }
 
@@ -1774,6 +1787,7 @@ static void kvm_relay_forkRetrySink(void *sender)
 {
 	void *reserved;
 	if (!ILibMemory_CanaryOK(sender)) { return; }
+	if (kvm_relay_deferWhileNested(sender, kvm_relay_forkRetrySink)) { return; }
 	reserved = ((void**)ILibMemory_Extra(sender))[1];
 	g_kvmForkRetryDispatch = 1;
 	ILibDuktape_MeshAgent_RemoteDesktop_KvmAutoRecover(reserved);

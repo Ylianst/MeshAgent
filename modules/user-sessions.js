@@ -515,6 +515,9 @@ function UserSessions()
                             while(uids.length>0)
                             {
                                 var tst = uids.pop();
+                                // getent passwd leaves out a GDM greeter's dynamic user once it is released, and
+                                // directory users when the NSS backend does not enumerate (sssd's default)
+                                if (pwd[tst] == null) { continue; }
                                 if (pwd[tst].desc.toLowerCase().indexOf('display manager') >= 0 || pwd[tst].user == 'gdm' || pwd[tst].user == 'lightdm' || pwd[tst].user == 'sddm' || pwd[tst].user == '_ldm')
                                 {
                                     if (parseInt(tst) < min)
@@ -609,10 +612,11 @@ function UserSessions()
         // logind reports every seatless session (SSH, systemd 256+ "manager") as active, so only a
         // seat-attached session can be the console.
         function linux_isConsoleSession(s) { return (s.Seat != ''); }
-        // Greeter, lock screen and service-manager sessions are not someone logged in
+        // Greeter, lock screen and service-manager sessions are not someone logged in, and neither is a
+        // closing one: its user logged out and only leftover processes (tmux, nohup) keep it alive
         function linux_isLoginSession(s)
         {
-            return (s.Class != 'greeter' && s.Class != 'lock-screen' && s.Class.indexOf('manager') != 0 && s.Class.indexOf('background') != 0);
+            return (s.Class != 'greeter' && s.Class != 'lock-screen' && s.Class.indexOf('manager') != 0 && s.Class.indexOf('background') != 0 && s.State != 'closing');
         }
         // The display manager's login screen, when it is what a seat shows
         function linux_seatGreeter(sessions)
@@ -623,15 +627,18 @@ function UserSessions()
             }
             return (null);
         }
-        // What a 'changed' consumer can observe: the login sessions and which one holds the console.
-        // Greeter, manager and background sessions, idle/lock hints and device lists also rewrite
-        // logind state but are left out on purpose.
+        // What a 'changed' consumer can observe: the login sessions and which session holds each seat.
+        // The holder counts even when it is no login, because a capture has to follow the seat to a
+        // greeter, and GNOME on Xorg leaves a logged-out session there for a minute or more before
+        // its greeter takes over. Greeter, manager and background sessions that do not hold a seat,
+        // idle/lock hints and device lists also rewrite logind state but are left out on purpose.
         function linux_sessionSignature(sessions)
         {
             var parts = [];
             for (var i = 0; i < sessions.length; ++i)
             {
                 var s = sessions[i];
+                if (linux_isConsoleSession(s) && s.Active == 'yes') { parts.push(s.Seat + '=' + s.Id); }
                 if (!linux_isLoginSession(s)) { continue; }
                 parts.push(s.Id + ':' + s.User + ':' + s.Seat + ':' + s.TTY + ':' + s.Class + ':' + (linux_isConsoleSession(s) ? s.Active : ''));
             }
@@ -654,7 +661,7 @@ function UserSessions()
         function linux_Onchange_run()
         {
             linux_Onchange_checkLoginCtl.timer = null;
-            linux_Onchange_checkLoginCtl.counter = 0;
+            linux_Onchange_checkLoginCtl.waitSince = null;
             linux_Onchange_checkLoginCtl();
         }
         function linux_Onchange_checkLoginCtl()
@@ -686,27 +693,32 @@ function UserSessions()
             {
                 console.info1("sessions unchanged, not emitting 'changed'");
                 state.lastConsoleActive = consoleActive;
-                state.counter = 0;
+                state.waitSince = null;
                 return;
             }
-            if (!loginActive && (consoleActive || state.lastConsoleActive) && state.counter <= 10)
+            if (!loginActive && (consoleActive || state.lastConsoleActive))
             {
-                // The console is between users (logout, user switch, login still starting). Wait for
-                // the next user to activate so one event carries the final state, then give up and
-                // report the greeter.
-                console.info1('No active console login, try again');
-                state.counter++;
-                state.timer = setTimeout(linux_Onchange_checkLoginCtl, 500);
-                return;
+                // The console is between users (logout, user switch, login still starting). Wait up to
+                // 5 s for the next user to activate so one event carries the final state, then give up
+                // and report the greeter. Timed rather than counted, since one look at logind can take
+                // a second with a few sessions open.
+                if (state.waitSince == null) { state.waitSince = Date.now(); }
+                var waited = Date.now() - state.waitSince;
+                if (waited >= 0 && waited < 5000)
+                {
+                    console.info1('No active console login, try again');
+                    state.timer = setTimeout(linux_Onchange_checkLoginCtl, 500);
+                    return;
+                }
             }
             console.info1("emitting 'changed'" + (loginActive ? '' : ' (no active console login)'));
             state.lastSig = sig;
             state.lastConsoleActive = consoleActive;
-            state.counter = 0;
+            state.waitSince = null;
             require('user-sessions').emit('changed');
         }
         linux_Onchange_checkLoginCtl.timer = null;
-        linux_Onchange_checkLoginCtl.counter = 0;
+        linux_Onchange_checkLoginCtl.waitSince = null;
         linux_Onchange_checkLoginCtl.lastSig = null;
         linux_Onchange_checkLoginCtl.lastConsoleActive = false;
         function linux_baseline()
@@ -757,8 +769,7 @@ function UserSessions()
                     var s = sessions[i];
                     var isConsole = linux_isConsoleSession(s);
                     if (isConsole) { seatSeen = true; }
-                    // closing: the user logged out and only leftover processes keep the session alive
-                    if (parseInt(s.User) < min || !linux_isLoginSession(s) || s.State == 'closing') { continue; }
+                    if (parseInt(s.User) < min || !linux_isLoginSession(s)) { continue; }
                     if (firstActive < 0 && s.State == 'active') { firstActive = ret.length; }
                     ret.push({ Username: s.Name, Domain: '', SessionId: s.Id, State: (isConsole && s.Active == 'yes') ? 'Active' : 'Online', uid: s.User, StationName: isConsole ? 'Console' : (s.TTY != '' ? s.TTY : (s.Remote == 'yes' ? 'Remote' : '')), Type: s.Type, Display: s.Display, Seat: s.Seat, Remote: (s.Remote == 'yes') });
                 }
@@ -1525,15 +1536,24 @@ function UserSessions()
         {
             p.__resolver(users);
         };
-        try
-        {
-            this.Current(p.__handler);
-        }
-        catch (e)
-        {
-            p.__rejector(e);
-        }
         p.parent = this;
+        p.__attempts = 0;
+        p.__run = function __run()
+        {
+            try
+            {
+                p.parent.Current(p.__handler);
+            }
+            catch (e)
+            {
+                // A timer can fire inside another caller's waitExit(), and Current() cannot start its own
+                // there. meshcore asks from a timer and has no rejection handler, so rejecting here lost
+                // the login or logout it was asking about. Ask again once that wait has returned.
+                if (String(e).indexOf('already in progress') >= 0 && ++p.__attempts < 120) { setTimeout(p.__run, 500); return; }
+                p.__rejector(e);
+            }
+        };
+        p.__run();
         return (p);
     }
 }
