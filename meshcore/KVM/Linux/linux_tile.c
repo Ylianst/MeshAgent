@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 #include "linux_tile.h"
+#include "meshcore/KVM/kvm_scale.h"
 #include "meshcore/meshdefines.h"
 #include "microstack/ILibParsers.h"
 
@@ -24,6 +25,9 @@ extern int TILE_WIDTH;
 extern int TILE_HEIGHT;
 extern int TILE_WIDTH_COUNT;
 extern int TILE_HEIGHT_COUNT;
+extern int SCALING_FACTOR;
+extern int SCALED_WIDTH;
+extern int SCALED_HEIGHT;
 extern struct tileInfo_t **g_tileInfo;
 
 int COMPRESSION_QUALITY = 50;
@@ -33,6 +37,21 @@ static int refWidth = 0;
 static int refHeight = 0;
 static int refBytesPerPixel = 0;
 static int tileRefreshPending = 1;
+
+// The scaled copy of the captured frame, kept between frames so only changed parts are scaled again
+static unsigned char *scaledFrame = NULL;
+static size_t scaledFrameSize = 0;
+static unsigned char *scaledChanged = NULL;	// The change hint of the scaled frame, one byte per tile of the size that is sent
+static size_t scaledChangedSize = 0;
+static kvm_scale_taps scaledTapsX, scaledTapsY;
+static int scaledSourceWidth = 0, scaledSourceHeight = 0, scaledBytesPerPixel = 0;
+// A copy of the capture the scaled frame was made from, kept from the first frame that comes without a change hint.
+// Such a frame is compared with it, so only what changed is scaled again.
+static unsigned char *scaledSource = NULL;
+static size_t scaledSourceSize = 0;
+static unsigned char *scaledSourceChanged = NULL;	// One byte per tile of the captured size
+static size_t scaledSourceChangedSize = 0;
+static int scaledSourceValid = 0;
 
 /******************************************************************************
  * EXTERNAL FUNCTIONS
@@ -55,6 +74,22 @@ void tile_info_free(void)
 	free(refFrame);
 	refFrame = NULL;
 	refWidth = refHeight = refBytesPerPixel = 0;
+	free(scaledFrame);
+	scaledFrame = NULL;
+	scaledFrameSize = 0;
+	free(scaledChanged);
+	scaledChanged = NULL;
+	scaledChangedSize = 0;
+	kvm_scale_taps_free(&scaledTapsX);
+	kvm_scale_taps_free(&scaledTapsY);
+	scaledSourceWidth = scaledSourceHeight = scaledBytesPerPixel = 0;
+	free(scaledSource);
+	scaledSource = NULL;
+	scaledSourceSize = 0;
+	free(scaledSourceChanged);
+	scaledSourceChanged = NULL;
+	scaledSourceChangedSize = 0;
+	scaledSourceValid = 0;
 }
 
 // One block for the row pointers and the tiles. Every tile starts stale, so the next pass sends the whole screen.
@@ -137,6 +172,188 @@ static int tile_colours_equal(const unsigned char *a, const unsigned char *b, si
 			(unusedByte != 2 && a[i + 2] != b[i + 2]) || (unusedByte != 3 && a[i + 3] != b[i + 3])) { return 0; }
 	}
 	return 1;
+}
+
+// Copies the tiles of the capture into scaledSource: all of them, or those marked in hint
+static void tile_scale_copy_source(const struct tileFrame_t *frame, const unsigned char *hint, int srcCols, int srcRows)
+{
+	size_t bpp = (size_t)frame->bytesPerPixel, rowLen = (size_t)frame->width * bpp, len = (size_t)TILE_WIDTH * bpp;
+	size_t lastLen = rowLen - (size_t)(srcCols - 1) * len;
+	int row, col, r, rows;
+
+	for (row = 0; row < srcRows; row++)
+	{
+		const unsigned char *cur = frame->pixels + (ptrdiff_t)row * TILE_HEIGHT * frame->stride;
+		unsigned char *copy = scaledSource + (size_t)row * TILE_HEIGHT * rowLen;
+		rows = frame->height - row * TILE_HEIGHT;
+		if (rows > TILE_HEIGHT) { rows = TILE_HEIGHT; }
+		for (r = 0; r < rows; r++, cur += frame->stride, copy += rowLen)
+		{
+			if (hint == NULL) { memcpy(copy, cur, rowLen); continue; }
+			for (col = 0; col < srcCols; col++)
+			{
+				if (hint[(size_t)row * (size_t)srcCols + (size_t)col]) { memcpy(copy + col * len, cur + col * len, (col == srcCols - 1) ? lastLen : len); }
+			}
+		}
+	}
+}
+
+// Marks in scaledSourceChanged the tiles of the capture that differ from scaledSource, and copies those, so the copy holds the capture afterwards
+static void tile_scale_compare_source(const struct tileFrame_t *frame, int srcCols, int srcRows)
+{
+	size_t bpp = (size_t)frame->bytesPerPixel, rowLen = (size_t)frame->width * bpp, len = (size_t)TILE_WIDTH * bpp;
+	size_t lastLen = rowLen - (size_t)(srcCols - 1) * len;
+	int row, col, r, rows;
+
+	memset(scaledSourceChanged, 0, (size_t)srcCols * (size_t)srcRows);
+	for (row = 0; row < srcRows; row++)
+	{
+		const unsigned char *cur = frame->pixels + (ptrdiff_t)row * TILE_HEIGHT * frame->stride;
+		unsigned char *copy = scaledSource + (size_t)row * TILE_HEIGHT * rowLen;
+		unsigned char *hint = scaledSourceChanged + (size_t)row * (size_t)srcCols;
+		rows = frame->height - row * TILE_HEIGHT;
+		if (rows > TILE_HEIGHT) { rows = TILE_HEIGHT; }
+		for (r = 0; r < rows; r++, cur += frame->stride, copy += rowLen)
+		{
+			for (col = 0; col < srcCols; col++)
+			{
+				size_t n = (col == srcCols - 1) ? lastLen : len;
+				if (memcmp(cur + col * len, copy + col * len, n) == 0) { continue; }
+				memcpy(copy + col * len, cur + col * len, n);
+				hint[col] = 1;
+			}
+		}
+	}
+}
+
+// Replaces a captured frame by its copy in the size that is sent, when the viewer's scaling is below 100%. At 100% the frame is left as it is.
+// Only the scaled tiles that a changed tile of the capture takes part in are made again. Without a change hint the capture is compared with a kept copy.
+// Returns 0, or -1 when the memory for the scaled frame could not be had, and the frame is then left as it is.
+int tile_scale_frame(struct tileFrame_t *frame)
+{
+	int bpp = frame->bytesPerPixel, dw = SCALED_WIDTH, dh = SCALED_HEIGHT, whole, row, col, srcCols, srcRows;
+	size_t need, sourceNeed, sourceTiles, tiles = (size_t)TILE_WIDTH_COUNT * (size_t)TILE_HEIGHT_COUNT;
+	const unsigned char *hint = frame->changed;
+
+	// A frame the tile code would not take either is passed on as it is, and only a failed allocation counts as a failure
+	if (SCALING_FACTOR >= 1024 || frame->pixels == NULL || frame->width <= 0 || frame->height <= 0 || dw <= 0 || dh <= 0 || tiles == 0 || (bpp != 3 && bpp != 4)) { return 0; }
+
+	// The lists are made again when the scaling or the captured size changed
+	if (kvm_scale_taps_build(&scaledTapsX, kvm_scale_span(dw, SCALING_FACTOR, frame->width), dw) != 0 ||
+		kvm_scale_taps_build(&scaledTapsY, kvm_scale_span(dh, SCALING_FACTOR, frame->height), dh) != 0) { return -1; }
+
+	need = (size_t)dw * (size_t)dh * (size_t)bpp;
+	whole = (scaledFrame == NULL || scaledFrameSize != need || scaledChanged == NULL || scaledChangedSize != tiles ||
+		scaledSourceWidth != frame->width || scaledSourceHeight != frame->height || scaledBytesPerPixel != bpp);
+	if (scaledFrame == NULL || scaledFrameSize != need)
+	{
+		free(scaledFrame);
+		scaledFrame = (unsigned char *)malloc(need);
+		scaledFrameSize = (scaledFrame != NULL) ? need : 0;
+	}
+	if (scaledChanged == NULL || scaledChangedSize != tiles)
+	{
+		free(scaledChanged);
+		scaledChanged = (unsigned char *)malloc(tiles);
+		scaledChangedSize = (scaledChanged != NULL) ? tiles : 0;
+	}
+	if (scaledFrame == NULL || scaledChanged == NULL) { return -1; }
+	scaledSourceWidth = frame->width;
+	scaledSourceHeight = frame->height;
+	scaledBytesPerPixel = bpp;
+
+	srcCols = (frame->width + TILE_WIDTH - 1) / TILE_WIDTH;
+	srcRows = (frame->height + TILE_HEIGHT - 1) / TILE_HEIGHT;
+	sourceNeed = (size_t)frame->width * (size_t)frame->height * (size_t)bpp;
+	sourceTiles = (size_t)srcCols * (size_t)srcRows;
+	if (scaledSourceSize != sourceNeed || scaledSourceChangedSize != sourceTiles) { scaledSourceValid = 0; }
+	if (hint == NULL)
+	{
+		// The capture gave no hint, so from the second such frame on the hint comes from the compare with the kept copy
+		if (scaledSourceSize != sourceNeed)
+		{
+			free(scaledSource);
+			scaledSource = (unsigned char *)malloc(sourceNeed);
+			scaledSourceSize = (scaledSource != NULL) ? sourceNeed : 0;
+		}
+		if (scaledSourceChangedSize != sourceTiles)
+		{
+			free(scaledSourceChanged);
+			scaledSourceChanged = (unsigned char *)malloc(sourceTiles);
+			scaledSourceChangedSize = (scaledSourceChanged != NULL) ? sourceTiles : 0;
+		}
+		if (scaledSource == NULL || scaledSourceChanged == NULL)
+		{
+			// Without the copy every such frame is scaled whole, which costs time but shows the right picture
+			scaledSourceValid = 0;
+			whole = 1;
+		}
+		else if (scaledSourceValid && !whole)
+		{
+			tile_scale_compare_source(frame, srcCols, srcRows);
+			hint = scaledSourceChanged;
+		}
+		else
+		{
+			tile_scale_copy_source(frame, NULL, srcCols, srcRows);
+			scaledSourceValid = 1;
+			whole = 1;
+		}
+	}
+	else if (scaledSourceValid)
+	{
+		// Kept in step on frames with a hint too, so a later frame without one is compared with what the scaled frame shows
+		tile_scale_copy_source(frame, hint, srcCols, srcRows);
+	}
+
+	if (whole)
+	{
+		kvm_scale_rect(frame->pixels, frame->stride, scaledFrame, (ptrdiff_t)dw * bpp, bpp, &scaledTapsX, &scaledTapsY, 0, 0, dw, dh);
+	}
+	else
+	{
+		memset(scaledChanged, 0, tiles);
+		for (row = 0; row < srcRows; row++)
+		{
+			const unsigned char *rowHint = hint + (size_t)row * (size_t)srcCols;
+			int y0, y1, x0, x1, r;
+			kvm_scale_range(&scaledTapsY, row * TILE_HEIGHT, (row + 1) * TILE_HEIGHT, &y0, &y1);
+			if (y0 >= y1) { continue; }
+			for (col = 0; col < srcCols; col++)
+			{
+				if (!rowHint[col]) { continue; }
+				kvm_scale_range(&scaledTapsX, col * TILE_WIDTH, (col + 1) * TILE_WIDTH, &x0, &x1);
+				if (x0 >= x1) { continue; }
+				for (r = y0 / TILE_HEIGHT; r <= (y1 - 1) / TILE_HEIGHT; r++)
+				{
+					memset(scaledChanged + (size_t)r * (size_t)TILE_WIDTH_COUNT + (size_t)(x0 / TILE_WIDTH), 1, (size_t)((x1 - 1) / TILE_WIDTH - x0 / TILE_WIDTH + 1));
+				}
+			}
+		}
+		// Each marked scaled tile is made once, whatever number of captured tiles marked it.
+		// Marked tiles next to each other in a row are made in one call, because a call per tile adds up the same source rows again for every tile.
+		for (row = 0; row < TILE_HEIGHT_COUNT; row++)
+		{
+			const unsigned char *rowChanged = scaledChanged + (size_t)row * (size_t)TILE_WIDTH_COUNT;
+			int y0 = row * TILE_HEIGHT, y1 = (y0 + TILE_HEIGHT > dh) ? dh : y0 + TILE_HEIGHT;
+			for (col = 0; col < TILE_WIDTH_COUNT; col++)
+			{
+				int end = col, x0 = col * TILE_WIDTH, x1;
+				if (!rowChanged[col]) { continue; }
+				while (end + 1 < TILE_WIDTH_COUNT && rowChanged[end + 1]) { end++; }
+				x1 = ((end + 1) * TILE_WIDTH > dw) ? dw : (end + 1) * TILE_WIDTH;
+				if (x0 < x1) { kvm_scale_rect(frame->pixels, frame->stride, scaledFrame, (ptrdiff_t)dw * bpp, bpp, &scaledTapsX, &scaledTapsY, x0, y0, x1, y1); }
+				col = end;
+			}
+		}
+	}
+
+	frame->pixels = scaledFrame;
+	frame->stride = (ptrdiff_t)dw * bpp;
+	frame->width = dw;
+	frame->height = dh;
+	frame->changed = whole ? NULL : scaledChanged;
+	return 0;
 }
 
 void tile_start_pass(const struct tileFrame_t *frame)
@@ -233,6 +450,8 @@ int getTileAt(int x, int y, void** buffer, long long *bufferSize, const struct t
 	int captureHeight = TILE_HEIGHT;
 	unsigned char *tileJpeg;
 	int tileJpegLength = 0;
+	// At half size and below the text is too small for the colour detail to matter, and 4:2:0 encodes in less time
+	int chroma420 = (SCALING_FACTOR <= 512);
 
 	*buffer = NULL; // If anything fails, this will be the indication.
 	*bufferSize = 0;
@@ -263,14 +482,14 @@ int getTileAt(int x, int y, void** buffer, long long *bufferSize, const struct t
 		// Whole tiles also on the right and bottom edge, out of the padded reference. The server's desktop multiplexer counts a picture
 		// in 16 pixel slots, and a picture cut off at the screen edge left its count wrong, so it was kept for good or dropped too early.
 		ptrdiff_t refStride = (ptrdiff_t)TILE_WIDTH_COUNT * TILE_WIDTH * refBytesPerPixel;
-		tileJpeg = write_JPEG_rect(refFrame + (ptrdiff_t)y * refStride + (ptrdiff_t)x * refBytesPerPixel, refStride, captureWidth, captureHeight, refBytesPerPixel, frame->format, COMPRESSION_QUALITY, &tileJpegLength);
+		tileJpeg = write_JPEG_rect(refFrame + (ptrdiff_t)y * refStride + (ptrdiff_t)x * refBytesPerPixel, refStride, captureWidth, captureHeight, refBytesPerPixel, frame->format, COMPRESSION_QUALITY, chroma420, &tileJpegLength);
 	}
 	else
 	{
 		// Without a reference the frame itself is encoded, and it ends at the screen edge
 		if (x + captureWidth > frame->width) { captureWidth = frame->width - x; }
 		if (y + captureHeight > frame->height) { captureHeight = frame->height - y; }
-		tileJpeg = write_JPEG_rect(frame->pixels + (ptrdiff_t)y * frame->stride + (ptrdiff_t)x * frame->bytesPerPixel, frame->stride, captureWidth, captureHeight, frame->bytesPerPixel, frame->format, COMPRESSION_QUALITY, &tileJpegLength);
+		tileJpeg = write_JPEG_rect(frame->pixels + (ptrdiff_t)y * frame->stride + (ptrdiff_t)x * frame->bytesPerPixel, frame->stride, captureWidth, captureHeight, frame->bytesPerPixel, frame->format, COMPRESSION_QUALITY, chroma420, &tileJpegLength);
 	}
 
 	// The packet header is written into the room in front of the JPEG, so the packet is sent from the encoder's buffer without a copy

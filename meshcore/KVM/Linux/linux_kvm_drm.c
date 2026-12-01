@@ -285,6 +285,11 @@ extern int g_enableEvents;
 
 extern void kvm_send_error(char *msg);
 extern void kvm_send_resolution();
+extern void kvm_update_scaled_size();
+extern int kvm_scaling_changed();
+extern void kvm_scaling_fallback();
+extern int SCALED_WIDTH;
+extern int SCALED_HEIGHT;
 extern void kvm_send_display();
 extern void kvm_send_display_list();
 extern int kvm_server_inputdata(char *block, int blocklen);
@@ -456,7 +461,7 @@ static int kvm_drm_send_dirty_tiles(const struct tileFrame_t *frame)
 		return 0;
 	}
 
-	if (frame->pixels == NULL || frame->width != SCREEN_WIDTH || frame->height != SCREEN_HEIGHT)
+	if (frame->pixels == NULL || frame->width != SCALED_WIDTH || frame->height != SCALED_HEIGHT)
 	{
 		return -1;
 	}
@@ -1951,16 +1956,8 @@ static void kvm_drm_publish_monitor_layout(const kvm_drm_output *outputs, int ou
 
 static void kvm_drm_update_tile_geometry()
 {
-	TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-	TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
-	if (SCREEN_WIDTH % TILE_WIDTH)
-	{
-		TILE_WIDTH_COUNT++;
-	}
-	if (SCREEN_HEIGHT % TILE_HEIGHT)
-	{
-		TILE_HEIGHT_COUNT++;
-	}
+	// The tiles lie on the size that is sent, which is the captured size times the viewer's scaling
+	kvm_update_scaled_size();
 }
 
 // mutter names an HDMI type-A connector "HDMI-<id>", but the kernel, libdrm, and our own
@@ -3768,7 +3765,8 @@ void *kvm_server_mainloop_drm(void *parm)
 			tile_frame_from_rgb24(&directFrame, desktopRgbBuffer, (ptrdiff_t)SCREEN_WIDTH * 3, SCREEN_WIDTH, SCREEN_HEIGHT);
 		}
 
-		if (SCREEN_WIDTH != reportedScreenWidth || SCREEN_HEIGHT != reportedScreenHeight || SCREEN_SEL != reportedScreenSel)
+		// A new scaling from the viewer changes the size that is sent, as a new screen size does
+		if (SCREEN_WIDTH != reportedScreenWidth || SCREEN_HEIGHT != reportedScreenHeight || SCREEN_SEL != reportedScreenSel || kvm_scaling_changed())
 		{
 			kvm_drm_update_tile_geometry();
 			kvm_send_resolution();
@@ -3792,7 +3790,12 @@ void *kvm_server_mainloop_drm(void *parm)
 			forceTileReset = 0;
 		}
 
-		if (kvm_drm_send_dirty_tiles(&directFrame) != 0)
+		// Below 100% the tile code gets the composed desktop in the size that is sent, and a frame that could not be scaled is not sent
+		if (tile_scale_frame(&directFrame) != 0)
+		{
+			kvm_scaling_fallback();
+		}
+		else if (kvm_drm_send_dirty_tiles(&directFrame) != 0)
 		{
 			g_shutdown = 1;
 		}

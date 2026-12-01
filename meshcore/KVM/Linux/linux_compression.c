@@ -153,7 +153,7 @@ void jpeg_output_free(void)
 	jpegOutLength = 0;
 }
 
-unsigned char *write_JPEG_rect(const unsigned char *pixels, ptrdiff_t stride, int image_width, int image_height, int components, J_COLOR_SPACE format, int quality, int *length)
+unsigned char *write_JPEG_rect(const unsigned char *pixels, ptrdiff_t stride, int image_width, int image_height, int components, J_COLOR_SPACE format, int quality, int chroma420, int *length)
 {
 	struct jpeg_compress_struct cinfo;
 	struct jpeg_error_jmp jerr;
@@ -183,10 +183,10 @@ unsigned char *write_JPEG_rect(const unsigned char *pixels, ptrdiff_t stride, in
 	cinfo.in_color_space = format;
 	jpeg_set_defaults(&cinfo);
 
-	// 4:4:4, 1x1 (no subsampling)
-	// The resolution of chrominance information (Cb & Cr) is preserved at the same rate as the luminance (Y) information
-	cinfo.comp_info[0].v_samp_factor = 1;
-	cinfo.comp_info[0].h_samp_factor = 1;
+	// 4:4:4 keeps the colour (Cb and Cr) at the resolution of the brightness (Y), 4:2:0 at half of it both ways.
+	// 4:2:0 encodes in less time, but coloured text on a dark background smears, dark blue the most.
+	cinfo.comp_info[0].v_samp_factor = chroma420 ? 2 : 1;
+	cinfo.comp_info[0].h_samp_factor = chroma420 ? 2 : 1;
 	cinfo.comp_info[1].v_samp_factor = 1;
 	cinfo.comp_info[1].h_samp_factor = 1;
 	cinfo.comp_info[2].v_samp_factor = 1;
@@ -215,7 +215,7 @@ unsigned char *write_JPEG_rect(const unsigned char *pixels, ptrdiff_t stride, in
 // The RGB24 entry point with the older contract, which macOS uses: the JPEG is a copy in jpeg_buffer that the caller frees
 int write_JPEG_buffer(JSAMPLE * image_buffer, int image_width, int image_height, int quality)
 {
-	unsigned char *jpeg = write_JPEG_rect(image_buffer, (ptrdiff_t)image_width * 3, image_width, image_height, 3, JCS_RGB, quality, &jpeg_buffer_length);
+	unsigned char *jpeg = write_JPEG_rect(image_buffer, (ptrdiff_t)image_width * 3, image_width, image_height, 3, JCS_RGB, quality, 0, &jpeg_buffer_length);
 
 	if (jpeg_buffer != NULL) { free(jpeg_buffer); jpeg_buffer = NULL; }
 	if (jpeg == NULL) { jpeg_buffer_length = 0; return 0; }

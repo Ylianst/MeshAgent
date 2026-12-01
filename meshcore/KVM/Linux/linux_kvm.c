@@ -120,8 +120,10 @@ int TILE_WIDTH = 0;
 int TILE_HEIGHT = 0;
 int TILE_WIDTH_COUNT = 0;
 int TILE_HEIGHT_COUNT = 0;
-int SCALING_FACTOR = 1024;		// Scaling factor, 1024 = 100%
-int SCALING_FACTOR_NEW = 1024;	// Desired scaling factor, 1024 = 100%
+int SCALING_FACTOR = 1024;		// The scaling in use, 1024 = 100%, which is also the most
+int SCALING_FACTOR_NEW = 1024;	// The scaling the viewer asked for
+int SCALED_WIDTH = 0;			// The size that is sent: the captured size times SCALING_FACTOR
+int SCALED_HEIGHT = 0;
 int FRAME_RATE_TIMER = 0;
 struct tileInfo_t **g_tileInfo = NULL;
 pthread_t kvmthread = (pthread_t)NULL;
@@ -496,13 +498,47 @@ KVM_MouseCursors kvm_fetch_currentCursor(Display *cursordisplay, int animated)
 	x11_exports->XFree(cursor_image);
 	return(ret);
 }
+
+// The viewer's scaling as it is applied: a picture larger than the screen has no more detail, so more than 100% is sent as 100%
+static int kvm_wanted_scaling()
+{
+	return (SCALING_FACTOR_NEW < 1024) ? SCALING_FACTOR_NEW : 1024;
+}
+
+// True when the viewer asked for another scaling than the one the size that is sent was made with
+int kvm_scaling_changed()
+{
+	return (kvm_wanted_scaling() != SCALING_FACTOR);
+}
+
+// The scaled frame could not be made, so the session goes on at 100%, which needs none of that memory.
+// The next pass sees a changed scaling and sends the full size. A later scaling from the viewer tries again.
+void kvm_scaling_fallback()
+{
+	SCALING_FACTOR_NEW = 1024;
+}
+
+// Sets the size that is sent from the captured size and the viewer's scaling, and the tile grid on it.
+// The viewer gets this size as the resolution, and its mouse position is in it.
+void kvm_update_scaled_size()
+{
+	SCALING_FACTOR = kvm_wanted_scaling();
+	SCALED_WIDTH = (int)((long long)SCREEN_WIDTH * SCALING_FACTOR / 1024);
+	SCALED_HEIGHT = (int)((long long)SCREEN_HEIGHT * SCALING_FACTOR / 1024);
+	if (SCALED_WIDTH < 1 && SCREEN_WIDTH > 0) { SCALED_WIDTH = 1; }
+	if (SCALED_HEIGHT < 1 && SCREEN_HEIGHT > 0) { SCALED_HEIGHT = 1; }
+
+	TILE_WIDTH_COUNT = (TILE_WIDTH > 0) ? (SCALED_WIDTH + TILE_WIDTH - 1) / TILE_WIDTH : 0;
+	TILE_HEIGHT_COUNT = (TILE_HEIGHT > 0) ? (SCALED_HEIGHT + TILE_HEIGHT - 1) / TILE_HEIGHT : 0;
+}
+
 void kvm_send_resolution()
 {
 	char buffer[8];
 	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_SCREEN);	// Write the type
 	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)8);				// Write the size
-	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)SCREEN_WIDTH);		// X position
-	((unsigned short*)buffer)[3] = (unsigned short)htons((unsigned short)SCREEN_HEIGHT);	// Y position
+	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)SCALED_WIDTH);		// X position
+	((unsigned short*)buffer)[3] = (unsigned short)htons((unsigned short)SCALED_HEIGHT);	// Y position
 
 	kvm_slave_send(buffer, sizeof(buffer));
 }
@@ -859,10 +895,7 @@ int kvm_init(int displayNo)
 	TILE_HEIGHT = 32;
 	FRAME_RATE_TIMER = 100;
 
-	TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-	TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
-	if (SCREEN_WIDTH % TILE_WIDTH) { TILE_WIDTH_COUNT++; }
-	if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+	kvm_update_scaled_size();
 
 	kvm_send_resolution();
 	kvm_send_display();
@@ -930,10 +963,7 @@ void CheckDesktopSwitch(int checkres)
 			CAPTURE_Y     = 0;
 		}
 
-		TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-		TILE_WIDTH_COUNT  = SCREEN_WIDTH  / TILE_WIDTH;
-		if (SCREEN_WIDTH  % TILE_WIDTH)  { TILE_WIDTH_COUNT++; }
-		if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+		kvm_update_scaled_size();
 
 		kvm_send_resolution();
 		kvm_send_display();
@@ -981,9 +1011,10 @@ int kvm_server_inputdata(char* block, int blocklen)
 			short w = 0;
 			if (size == 10 || size == 12)
 			{
-				// Client sends coords relative to the captured region; translate to absolute screen coords
-				x = ((int)ntohs(ILibUnaligned_Read16(block + 6))) + CAPTURE_X;
-				y = ((int)ntohs(ILibUnaligned_Read16(block + 8))) + CAPTURE_Y;
+				// The viewer's position is in the size that is sent and relative to the captured region.
+				// It is divided by the scaling, to the middle of the screen pixels it shows, then moved to absolute screen coordinates.
+				x = (((int)ntohs(ILibUnaligned_Read16(block + 6))) * 1024 + 512) / SCALING_FACTOR + CAPTURE_X;
+				y = (((int)ntohs(ILibUnaligned_Read16(block + 8))) * 1024 + 512) / SCALING_FACTOR + CAPTURE_Y;
 				if (size == 12) w = ((short)ntohs(ILibUnaligned_Read16(block + 10)));
 				if (logFile) { fprintf(logFile, "RemoteMouseMove: (%d, %d)\n", x, y); }
 				// printf("x:%d, y:%d, b:%d, w:%d\n", x, y, block[5], w);
@@ -1271,16 +1302,21 @@ static int kvm_write_all(int fd, const char *buffer, size_t len)
 }
 
 // Marks the tiles a rectangle of the captured screen touches
+// The tiles of the captured size, which the damage of the X server and the drawn pointer are marked in.
+// TILE_WIDTH_COUNT and TILE_HEIGHT_COUNT are the tiles of the size that is sent, fewer when the viewer scales down.
+#define KVM_X11_CAPTURE_COLS ((SCREEN_WIDTH + TILE_WIDTH - 1) / TILE_WIDTH)
+#define KVM_X11_CAPTURE_ROWS ((SCREEN_HEIGHT + TILE_HEIGHT - 1) / TILE_HEIGHT)
+
 static void kvm_x11_mark_tiles(unsigned char *tiles, int x, int y, int w, int h)
 {
-	int c0, c1, r0, r1, r;
+	int c0, c1, r0, r1, r, cols = KVM_X11_CAPTURE_COLS, rows = KVM_X11_CAPTURE_ROWS;
 	if (x < 0) { w += x; x = 0; }
 	if (y < 0) { h += y; y = 0; }
 	if (w <= 0 || h <= 0 || x >= SCREEN_WIDTH || y >= SCREEN_HEIGHT) { return; }
 	c0 = x / TILE_WIDTH; c1 = (x + w - 1) / TILE_WIDTH; r0 = y / TILE_HEIGHT; r1 = (y + h - 1) / TILE_HEIGHT;
-	if (c1 >= TILE_WIDTH_COUNT) { c1 = TILE_WIDTH_COUNT - 1; }
-	if (r1 >= TILE_HEIGHT_COUNT) { r1 = TILE_HEIGHT_COUNT - 1; }
-	for (r = r0; r <= r1; r++) { memset(tiles + (size_t)r * TILE_WIDTH_COUNT + c0, 1, (size_t)(c1 - c0 + 1)); }
+	if (c1 >= cols) { c1 = cols - 1; }
+	if (r1 >= rows) { r1 = rows - 1; }
+	for (r = r0; r <= r1; r++) { memset(tiles + (size_t)r * cols + c0, 1, (size_t)(c1 - c0 + 1)); }
 }
 
 // Detaches and frees the shared memory image of the capture
@@ -1477,13 +1513,18 @@ void* kvm_server_mainloop_x11(void* parm)
 			// Re-enumerate physical monitors and update capture region
 			kvm_enumerate_monitors();
 
-			TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-			TILE_WIDTH_COUNT  = SCREEN_WIDTH  / TILE_WIDTH;
-			if (SCREEN_WIDTH  % TILE_WIDTH)  { TILE_WIDTH_COUNT++; }
-			if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
+			kvm_update_scaled_size();
 
 			kvm_send_resolution();
 			kvm_send_display_list();
+			tile_info_alloc();
+		}
+
+		// A new scaling from the viewer: the size that is sent and its tiles are set again, and the whole picture goes out in that size
+		if (kvm_scaling_changed())
+		{
+			kvm_update_scaled_size();
+			kvm_send_resolution();
 			tile_info_alloc();
 		}
 
@@ -1659,7 +1700,7 @@ void* kvm_server_mainloop_x11(void* parm)
 		// The tiles the X server reports as changed since the last frame. With nothing changed, nothing to send and the pointer still, the frame is skipped.
 		if (xdamage != 0 && image != NULL)
 		{
-			size_t tiles = (size_t)TILE_WIDTH_COUNT * (size_t)TILE_HEIGHT_COUNT;
+			size_t tiles = (size_t)KVM_X11_CAPTURE_COLS * (size_t)KVM_X11_CAPTURE_ROWS;
 			int damaged = 0;
 			if (damagedTilesSize != tiles)
 			{
@@ -1788,6 +1829,9 @@ void* kvm_server_mainloop_x11(void* parm)
 			{
 				framesSinceFull = 0;
 			}
+			// Below 100% the tile code gets the frame in the size that is sent, with the pointer already drawn into it.
+			// A frame that could not be scaled does not fit the tiles, so tile_start_pass() sends nothing for it.
+			if (tile_scale_frame(&frame) != 0) { kvm_scaling_fallback(); }
 			tile_start_pass(&frame);
 
 			for (y = 0; y < TILE_HEIGHT_COUNT; y++) {
