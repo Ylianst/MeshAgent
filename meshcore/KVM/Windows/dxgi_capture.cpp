@@ -80,6 +80,7 @@ static int dupY = 0;
 static int dupW = 0;
 static int dupH = 0;
 static int unsupported = 0;
+static int wroteDest = 0;	// The last dxgi_capture_frame() got as far as writing into dest
 static int failed = 0;
 static DWORD failedAt = 0;
 static DWORD failedWait = 0;
@@ -178,6 +179,11 @@ extern "C" void dxgi_capture_release(void)
 extern "C" int dxgi_capture_unsupported(void)
 {
 	return unsupported;
+}
+
+extern "C" int dxgi_capture_wrote(void)
+{
+	return wroteDest;
 }
 
 // One attempt per wait, so the secure desktop or a disconnected session does not cost a failed start per frame
@@ -786,6 +792,7 @@ extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spa
 
 	*rects = NULL;
 	*rectCount = -1;
+	wroteDest = 0;
 	// A span smaller than dest enlarges the picture with the same weights: a scaled pixel then lies in one or two screen pixels
 	if (unsupported || spanW < 1 || spanH < 1) { return 1; }
 	mapSrcW = spanW;
@@ -819,6 +826,7 @@ extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spa
 
 	// Areas of the rectangle that no output covers are never written, so they keep the black they had
 	changedCount = 0;
+	wroteDest = 1;
 	for (i = 0; i < outCount; i++) { outs[i].first = outs[i].end = 0; }
 	for (i = 0; i < outCount && result == 0; i++)
 	{

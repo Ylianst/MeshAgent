@@ -119,6 +119,9 @@ int g_restartcount = 0;
 static long long g_lastKvmSpawn = 0;	// ILibGetUptime() when the current slave was started
 #define KVM_RESTART_MAX_BURST 5			// crashed slaves in a row before the session is ended
 #define KVM_RESTART_RESET_MS 30000		// a slave that ran this long was healthy, so the count starts again
+#define KVM_STILL_RAMP 1000				// ms of still screen after which the GDI frame period is KVM_STILL_PERIOD
+#define KVM_STILL_PERIOD 2000			// longest frame period in ms on a still screen
+static volatile LONG g_frameWake = 0;	// A viewer command that changes the picture arrived, so a long wait on a still screen ends
 int g_slavekvm = 0;
 static ILibProcessPipe_Process gChildProcess;
 int kvm_relay_restart(int paused, void *pipeMgr, char *exePath, ILibKVM_WriteHandler writeHandler, void *reserved);
@@ -535,6 +538,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 			break;
 		// KVM_WriteLog(writeHandler, reserved, "Key[%u] UP: %d", (unsigned char)(block[5]), block[4]);
 		KeyAction(block[5], block[4]);
+		InterlockedExchange(&g_frameWake, 1);
 		break;
 	}
 	case MNG_KVM_KEY_UNICODE: // Unicode key
@@ -543,6 +547,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 			break;
 		// KVM_WriteLog(writeHandler, reserved, "UnicodeKey[%u] UP: %d", ((((unsigned char)block[5]) << 8) + ((unsigned char)block[6])), block[4]);
 		KeyActionUnicode(((((unsigned char)block[5]) << 8) + ((unsigned char)block[6])), block[4]);
+		InterlockedExchange(&g_frameWake, 1);
 		break;
 	}
 	case MNG_KVM_MOUSE: // Mouse
@@ -571,6 +576,8 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 			if (size == 12)
 				w = ((short)ntohs(((short *)(block))[5]));
 			MouseAction((((double)x / (double)SCREEN_WIDTH)), (((double)y / (double)SCREEN_HEIGHT)), (int)(unsigned char)(block[5]), w);
+			// A button or the wheel changes the screen, a mouse that only moves does not
+			if (block[5] != 0 || w != 0) { InterlockedExchange(&g_frameWake, 1); }
 		}
 		break;
 	}
@@ -586,7 +593,10 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 		{
 			int ns = ((int)ntohs(((unsigned short *)(block + 6))[0]));
 			if (ns >= 64 && ns <= 4096)
+			{
+				if (ns != SCALING_FACTOR_NEW) { InterlockedExchange(&g_frameWake, 1); }
 				SCALING_FACTOR_NEW = ns;
+			}
 		}
 		if (size >= 6)
 		{
@@ -612,6 +622,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 
 		// The next pass sends the whole screen again
 		tile_request_refresh();
+		InterlockedExchange(&g_frameWake, 1);
 
 		break;
 	}
@@ -644,6 +655,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 	case MNG_KVM_TOUCH:
 	{
 		int r = 0;
+		InterlockedExchange(&g_frameWake, 1);
 
 		if (block[4] == 1) // Version 1 touch structure (Very simple)
 		{
@@ -695,6 +707,7 @@ int kvm_server_inputdata(char *block, int blocklen, ILibKVM_WriteHandler writeHa
 			SCREEN_SEL_TARGET = 0;
 		else
 			SCREEN_SEL_TARGET = x;
+		InterlockedExchange(&g_frameWake, 1);
 		break;
 	}
 	}
@@ -871,6 +884,36 @@ DWORD WINAPI kvm_mainloopinput(LPVOID Param)
 #endif
 
 // This is the main KVM pooling loop. It will look at the display and see if any changes occur. [Runs as daemon if Windows Service]
+// Sends what the cursor hook queued, but keeps only the latest cursor position for the next frame, which uses it to draw the cursor
+static void kvm_send_pending(ILibKVM_WriteHandler writeHandler, void *reserved, long *pendingMove, int sentHideCursor)
+{
+	char *tmoBuffer;
+	while ((tmoBuffer = ILibQueue_DeQueue(gPendingPackets)) != NULL)
+	{
+		if (ntohs(((unsigned short *)tmoBuffer)[0]) == MNG_KVM_MOUSE_MOVE)
+		{
+			if (SCREEN_SEL_TARGET == 0)
+			{
+				pendingMove[0] = 1;
+				pendingMove[1] = ((long *)tmoBuffer)[1] - VSCREEN_X;
+				pendingMove[2] = ((long *)tmoBuffer)[2] - VSCREEN_Y;
+			}
+			else if (((long *)tmoBuffer)[1] >= SCREEN_X && ((long *)tmoBuffer)[1] <= (SCREEN_X + SCREEN_WIDTH) &&
+				((long *)tmoBuffer)[2] >= SCREEN_Y && ((long *)tmoBuffer)[2] <= (SCREEN_Y + SCREEN_HEIGHT))
+			{
+				pendingMove[0] = 1;
+				pendingMove[1] = ((long *)tmoBuffer)[1] - SCREEN_X;
+				pendingMove[2] = ((long *)tmoBuffer)[2] - SCREEN_Y;
+			}
+		}
+		else if (ntohs(((unsigned short *)tmoBuffer)[0]) != MNG_KVM_MOUSE_CURSOR || sentHideCursor == 0)
+		{
+			writeHandler(tmoBuffer, (int)ILibMemory_Size(tmoBuffer), reserved);
+		}
+		ILibMemory_Free(tmoBuffer);
+	}
+}
+
 DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 {
 	// long cur_timestamp = 0;
@@ -885,6 +928,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	void *reserved = ((void **)parm)[1];
 	char *tmoBuffer;
 	long mouseMove[3] = {0, 0, 0};
+	long pendingMove[3] = {0, 0, 0};
 	int sentHideCursor = 0;
 	long long captureFailedSince = 0;
 
@@ -961,10 +1005,15 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 	KVMDEBUG("kvm_server_mainloop / start3", (int)GetCurrentThreadId());
 
 	LARGE_INTEGER frameFreq, frameNow;
-	long long frameDeadline, frameMinIdle;
+	long long frameDeadline, frameMinIdle, frameNormal, stillSince;
+	int period, wake, moved, stillMs;
+	POINT cursorNow = { 0, 0 }, cursorLast = { 0, 0 };
+	LASTINPUTINFO lastInput = { sizeof(LASTINPUTINFO), 0 };
+	DWORD lastInputTick = 0;
 	QueryPerformanceFrequency(&frameFreq);
 	QueryPerformanceCounter(&frameNow);
 	frameDeadline = frameNow.QuadPart;
+	stillSince = frameNow.QuadPart;
 
 	// Loop and send only when a tile changes.
 	while (!g_shutdown)
@@ -978,37 +1027,11 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		// Enter Alertable State, so we can dispatch any packets if necessary.
 		// We are doing it here, in case we need to merge any data with the bitmaps
 		SleepEx(0, TRUE);
-		mouseMove[0] = 0;
-		while ((tmoBuffer = ILibQueue_DeQueue(gPendingPackets)) != NULL)
-		{
-			if (ntohs(((unsigned short *)tmoBuffer)[0]) == MNG_KVM_MOUSE_MOVE)
-			{
-				if (SCREEN_SEL_TARGET == 0)
-				{
-					mouseMove[0] = 1;
-					mouseMove[1] = ((long *)tmoBuffer)[1] - VSCREEN_X;
-					mouseMove[2] = ((long *)tmoBuffer)[2] - VSCREEN_Y;
-				}
-				else
-				{
-					if (((long *)tmoBuffer)[1] >= SCREEN_X && ((long *)tmoBuffer)[1] <= (SCREEN_X + SCREEN_WIDTH) &&
-						((long *)tmoBuffer)[2] >= SCREEN_Y && ((long *)tmoBuffer)[2] <= (SCREEN_Y + SCREEN_HEIGHT))
-					{
-						mouseMove[0] = 1;
-						mouseMove[1] = ((long *)tmoBuffer)[1] - SCREEN_X;
-						mouseMove[2] = ((long *)tmoBuffer)[2] - SCREEN_Y;
-					}
-				}
-			}
-			else
-			{
-				if (ntohs(((unsigned short *)tmoBuffer)[0]) != MNG_KVM_MOUSE_CURSOR || sentHideCursor == 0)
-				{
-					writeHandler(tmoBuffer, (int)ILibMemory_Size(tmoBuffer), reserved);
-				}
-			}
-			ILibMemory_Free(tmoBuffer);
-		}
+		kvm_send_pending(writeHandler, reserved, pendingMove, sentHideCursor);
+		mouseMove[0] = pendingMove[0];
+		mouseMove[1] = pendingMove[1];
+		mouseMove[2] = pendingMove[2];
+		pendingMove[0] = 0;
 		if (mouseMove[0] == 0 && (gRemoteMouseRenderDefault != 0 || gRemoteMouseMoved == 0))
 		{
 			mouseMove[0] = 1;
@@ -1073,7 +1096,7 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 		else
 		{
 			captureFailedSince = 0;
-			tile_start_pass(desktop);
+			if (tile_start_pass(desktop) > 0) { QueryPerformanceCounter(&frameNow); stillSince = frameNow.QuadPart; }
 			for (row = 0; row < TILE_HEIGHT_COUNT; row++)
 			{
 				for (col = 0; col < TILE_WIDTH_COUNT; col++)
@@ -1118,18 +1141,55 @@ DWORD WINAPI kvm_server_mainloop_ex(LPVOID parm)
 
 		KVMDEBUG("kvm_server_mainloop / loop3", (int)GetCurrentThreadId());
 
+		// A GDI capture costs the same whether the screen changed or not, so the period grows on a still screen.
+		// DXGI needs none of this, it reports an unchanged screen without copying it.
+		period = FRAME_RATE_TIMER;
+		if (tile_capture_is_gdi())
+		{
+			// The steps go by how long the screen has been still, not by frames, so every frame timer reaches the cap after KVM_STILL_RAMP
+			QueryPerformanceCounter(&frameNow);
+			stillMs = (int)((frameNow.QuadPart - stillSince) * 1000 / frameFreq.QuadPart);
+			if (stillMs >= KVM_STILL_RAMP) { period = KVM_STILL_PERIOD; }
+			else if (stillMs >= KVM_STILL_RAMP / 2) { period *= 4; }
+			else if (stillMs >= KVM_STILL_RAMP / 4) { period *= 2; }
+			if (stillMs < KVM_STILL_RAMP && period > KVM_STILL_RAMP - stillMs) { period = KVM_STILL_RAMP - stillMs; }
+			if (period > KVM_STILL_PERIOD) { period = KVM_STILL_PERIOD; }
+			if (period < FRAME_RATE_TIMER) { period = FRAME_RATE_TIMER; }
+		}
+
 		// The frame timer is the frame period, so the work of this frame comes off the wait and a late Sleep() is made up in the next frame.
 		// At least a quarter of the timer is always slept, for a machine where the work alone takes longer than the timer.
 		QueryPerformanceCounter(&frameNow);
-		frameDeadline += (long long)FRAME_RATE_TIMER * frameFreq.QuadPart / 1000;
+		frameNormal = frameDeadline + (long long)FRAME_RATE_TIMER * frameFreq.QuadPart / 1000;
+		frameDeadline += (long long)period * frameFreq.QuadPart / 1000;
 		frameMinIdle = frameNow.QuadPart + (long long)(FRAME_RATE_TIMER / 4) * frameFreq.QuadPart / 1000;
 		if (frameDeadline < frameMinIdle) { frameDeadline = frameMinIdle; }
+		if (frameNormal < frameMinIdle) { frameNormal = frameMinIdle; }
 		do
 		{
+			// Only what changes the picture ends the long wait: a viewer command that does, or a key, a click or the wheel at the machine
+			wake = (InterlockedExchange(&g_frameWake, 0) != 0);
+			if (GetLastInputInfo(&lastInput) && lastInput.dwTime != lastInputTick)
+			{
+				lastInputTick = lastInput.dwTime;
+				// Input with the cursor where it was is a key, a click or the wheel. A mouse that only moved changes nothing,
+				// unless a button is down or the cursor is drawn into the frame.
+				moved = (GetCursorPos(&cursorNow) && (cursorNow.x != cursorLast.x || cursorNow.y != cursorLast.y));
+				cursorLast = cursorNow;
+				if (!moved || mouseMove[0] != 0 || ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0) { wake = 1; }
+			}
+			if (wake)
+			{
+				QueryPerformanceCounter(&frameNow);
+				stillSince = frameNow.QuadPart;
+				if (frameDeadline > frameNormal) { frameDeadline = frameNormal; }
+			}
 			QueryPerformanceCounter(&frameNow);
 			height = (int)((frameDeadline - frameNow.QuadPart) * 1000 / frameFreq.QuadPart);
-			if (height > 0) { Sleep(height > 50 ? 50 : height); }
+			// An APC from the cursor hook ends the sleep, so a new cursor shape goes out now and not with the next frame
+			if (height > 0) { SleepEx(height > 50 ? 50 : height, TRUE); }
 			SleepEx(0, TRUE);
+			kvm_send_pending(writeHandler, reserved, pendingMove, sentHideCursor);
 		} while (!g_shutdown && height > 0);
 	}
 

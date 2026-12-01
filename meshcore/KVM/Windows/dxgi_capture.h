@@ -32,6 +32,7 @@ void dxgi_capture_release(void);
 
 // Set once Desktop Duplication cannot work on this system at all, for example on Windows 7
 int dxgi_capture_unsupported(void);
+int dxgi_capture_wrote(void);		// The last dxgi_capture_frame() may have written into dest, also when it failed
 
 #ifdef __cplusplus
 }

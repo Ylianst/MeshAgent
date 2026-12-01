@@ -493,6 +493,26 @@ static tileInfo_t **tileInfo = NULL;			// One block that holds the row pointers 
 static volatile LONG tileRefreshPending = 0;
 static int tileCheckAll = 1;					// The capture gave no changed areas, so the next pass compares every tile
 
+// A BitBlt() from the screen costs CPU time by its area and GDI reports no changed areas. So only one GDI capture in
+// GDI_FULL_EVERY takes the whole screen, and the others take the box that changed since the whole capture before it.
+#define GDI_FULL_EVERY 4
+static int gdiSinceFull = GDI_FULL_EVERY;		// Captures since the last whole one, the next one is whole at GDI_FULL_EVERY
+static int gdiLastWasFull = 0;					// The frame of the next pass comes from a whole GDI capture
+static RECT gdiHot = { 0, 0, 0, 0 };			// What a partial capture takes, in buffer pixels. Empty when nothing changed
+static RECT gdiSeen = { 0, 0, 0, 0 };			// Box of the tiles that changed since the last whole capture
+static HCURSOR gdiCursorShape = NULL;			// The cursor drawn into the kept bitmap, NULL when none is
+static long gdiCursorX = 0, gdiCursorY = 0;
+
+// The next GDI capture takes the whole screen
+static void gdi_capture_reset(void)
+{
+	gdiSinceFull = GDI_FULL_EVERY;
+	gdiLastWasFull = 0;
+	SetRectEmpty(&gdiHot);
+	SetRectEmpty(&gdiSeen);
+	gdiCursorShape = NULL;
+}
+
 // The tiles as they were when last found changed, in the layout of the desktop buffer
 static unsigned char *refFrame = NULL;
 static long long refFrameSize = 0;
@@ -538,6 +558,7 @@ void tile_info_free(void)
 void tile_info_alloc(void)
 {
 	tile_info_free();
+	gdi_capture_reset(); // Called for every display, resolution, scaling and desktop change
 	TILE_WIDTH_COUNT = (SCALED_WIDTH + TILE_WIDTH - 1) / TILE_WIDTH;
 	TILE_HEIGHT_COUNT = (SCALED_HEIGHT + TILE_HEIGHT - 1) / TILE_HEIGHT;
 
@@ -561,10 +582,13 @@ void tile_request_refresh(void)
 // The frame is compared in memory order, a pixel row at a time, because tile by tile is several times slower on some processors.
 // Exact, a hash could miss a change. Only the parts that differ are copied, so the reference holds the frame afterwards.
 // With changed areas from the capture only the tiles under them are compared, the others are unchanged in the frame.
-void tile_start_pass(void *desktop)
+// Returns the number of changed tiles.
+int tile_start_pass(void *desktop)
 {
 	int all = (int)InterlockedExchange(&tileRefreshPending, 0);
 	int checkAll = tileCheckAll;
+	int changed = 0;
+	int minRow = TILE_HEIGHT_COUNT, maxRow = -1, minCol = TILE_WIDTH_COUNT, maxCol = -1;
 #ifdef KVM_ALL_TILES
 	all = 1;
 #endif
@@ -588,7 +612,15 @@ void tile_start_pass(void *desktop)
 			tiles[col].flags = tiles[col].stale ? TILE_CHANGED : TILE_DONE;
 			any |= tiles[col].check;
 		}
-		if (refFrame == NULL) { continue; }
+		if (refFrame == NULL)
+		{
+			changed += TILE_WIDTH_COUNT;
+			minRow = row; // The rows are walked from the last to the first
+			if (maxRow < 0) { maxRow = row; }
+			minCol = 0;
+			maxCol = TILE_WIDTH_COUNT - 1;
+			continue;
+		}
 
 		unsigned char *ref = refFrame + offset;
 		for (int r = 0; any && r < TILE_HEIGHT; r++, cur += stride, ref += stride)
@@ -601,8 +633,37 @@ void tile_start_pass(void *desktop)
 				tiles[col].flags = TILE_CHANGED;
 			}
 		}
-		for (int col = 0; col < TILE_WIDTH_COUNT; col++) { tiles[col].stale = 0; tiles[col].check = 0; }
+		for (int col = 0; col < TILE_WIDTH_COUNT; col++)
+		{
+			tiles[col].stale = 0;
+			tiles[col].check = 0;
+			if (tiles[col].flags != TILE_CHANGED) { continue; }
+			changed++;
+			minRow = row;
+			if (maxRow < 0) { maxRow = row; }
+			if (col < minCol) { minCol = col; }
+			if (col > maxCol) { maxCol = col; }
+		}
 	}
+
+	if (changed > 0)
+	{
+		RECT box = { minCol * TILE_WIDTH, minRow * TILE_HEIGHT, (maxCol + 1) * TILE_WIDTH, (maxRow + 1) * TILE_HEIGHT };
+		UnionRect(&gdiSeen, &gdiSeen, &box);
+	}
+	// A whole GDI capture ends a round: what changed during it is what the partial captures of the next round take
+	if (gdiLastWasFull)
+	{
+		gdiHot = gdiSeen;
+		SetRectEmpty(&gdiSeen);
+		gdiLastWasFull = 0;
+	}
+	return changed;
+}
+
+int tile_capture_is_gdi(void)
+{
+	return captureHoldsDxgiFrame == 0;
 }
 
 //Fetches the encoded jpeg tile at the given location. The neighboring tiles are coalesed to form a larger jpeg before returning.
@@ -836,6 +897,7 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 	// and with the screen rounded up on its own the ratio changed, so the picture lost its edge and the mouse was off.
 	int spanW = (int)(((long long)w * 1024 + SCALING_FACTOR / 2) / SCALING_FACTOR);
 	int spanH = (int)(((long long)h * 1024 + SCALING_FACTOR / 2) / SCALING_FACTOR);
+	int dxgiWrote = 0;
 
 	*buffer = NULL; // If anything fails, this will be the indication.
 	*bufferSize = 0;
@@ -847,6 +909,7 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 		if (captureBufferSize != size)
 		{
 			free(captureBuffer);
+			dxgiWrote = 1;
 			captureHoldsDxgiFrame = 0;
 			cursorSaveW = cursorSaveH = 0;
 			if ((captureBuffer = calloc(1, (size_t)size)) == NULL) { captureBufferSize = 0; return 1; }
@@ -875,9 +938,11 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 			return 0;
 		}
 	}
+	// After a DXGI frame, or a failed one that got as far as writing, the buffer no longer holds what the kept bitmap holds
+	if (!dxgi_capture_unsupported() && dxgi_capture_wrote()) { dxgiWrote = 1; }
+	if (captureHoldsDxgiFrame || dxgiWrote) { gdi_capture_reset(); }
 	captureHoldsDxgiFrame = 0;
 	cursorSaveW = cursorSaveH = 0;
-	tileCheckAll = 1; // GDI gives no changed areas
 
 	if (hDesktopDC) ReleaseDC(NULL, hDesktopDC);
 	if ((hDesktopDC = GetDC(NULL)) == NULL) { KVMDEBUG("GetDC(NULL) returned NULL", 0); return 1; } // We need to do this incase the current desktop changes.
@@ -894,9 +959,65 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 		}
 		capturedWidth = w;
 		capturedHeight = h;
+		gdi_capture_reset();
 	}
 
 	if (SelectObject(hCaptureDC, hCapturedBitmap) == NULL) { KVMDEBUG("SelectObject() failed", 0); return(1); }
+
+	// Looked up before the capture, because a partial capture is only right while the drawn cursor stays as it is
+	CURSORINFO info = { 0 };
+	HCURSOR shape = NULL;
+	int hotX = 0, hotY = 0, cw = 0, ch = 0;
+	info.cbSize = sizeof(info);
+	if (mouseMove[0] != 0 && GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0 && cursor_metrics(info.hCursor, &hotX, &hotY, &cw, &ch) == 0) { shape = info.hCursor; }
+	int cursorSame = (shape == gdiCursorShape && (shape == NULL || (mouseMove[1] == gdiCursorX && mouseMove[2] == gdiCursorY)));
+	long long hotArea = (long long)(gdiHot.right - gdiHot.left) * (gdiHot.bottom - gdiHot.top);
+
+	// A box over half the screen saves too little, and a pending refresh sends every tile, so both take the whole screen
+	if (SCALING_FACTOR == 1024 && gdiSinceFull < GDI_FULL_EVERY && cursorSame && tileRefreshPending == 0 && !IsRectEmpty(&gdiHot) && hotArea * 2 < (long long)w * h
+		&& PIXEL_SIZE == 4 && captureBuffer != NULL && captureBufferSize == (long long)w * h * 4)
+	{
+		RECT r = gdiHot;
+		int first = h - r.bottom; // Row 0 of the bottom-up frame is the last one on the screen
+
+		gdiSinceFull++;
+		if (BitBlt(hCaptureDC, r.left, r.top, r.right - r.left, r.bottom - r.top, hDesktopDC, SCREEN_X + r.left, SCREEN_Y + r.top, SRCCOPY) == FALSE)
+		{
+			KVMDEBUG("BitBlt() returned FALSE", 0);
+			gdi_capture_reset();
+			return 1;
+		}
+		if (shape != NULL)
+		{
+			// Only inside the box, because outside it the cursor is still in the bitmap and a second draw would blend it twice
+			int saved = SaveDC(hCaptureDC);
+			IntersectClipRect(hCaptureDC, r.left, r.top, r.right, r.bottom);
+			DrawIconEx(hCaptureDC, mouseMove[1] - hotX, mouseMove[2] - hotY, shape, 0, 0, 0, NULL, DI_NORMAL);
+			RestoreDC(hCaptureDC, saved);
+		}
+
+		// GetDIBits() reads whole rows, so the rows of the box are read over the full width
+		ZeroMemory(&bmpInfo, sizeof(BITMAPINFO));
+		bmpInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		bmpInfo.bmiHeader.biWidth = w;
+		bmpInfo.bmiHeader.biHeight = h;
+		bmpInfo.bmiHeader.biPlanes = 1;
+		bmpInfo.bmiHeader.biBitCount = 32;
+		bmpInfo.bmiHeader.biCompression = BI_RGB;
+		if (GetDIBits(hDesktopDC, hCapturedBitmap, first, r.bottom - r.top, (char *)captureBuffer + (size_t)first * w * 4, &bmpInfo, DIB_RGB_COLORS) == 0)
+		{
+			KVMDEBUG("GetDIBits() failed", 0);
+			gdi_capture_reset();
+			return 1;
+		}
+		tile_check_rect(r.left, r.top, r.right, r.bottom);
+		*buffer = captureBuffer;
+		*bufferSize = captureBufferSize;
+		return 0;
+	}
+
+	gdiSinceFull = GDI_FULL_EVERY; // So a failed capture is followed by a whole one
+	tileCheckAll = 1; // A whole GDI capture gives no changed areas
 	if (SCALING_FACTOR == 1024)
 	{
 		if (BitBlt(hCaptureDC, 0, 0, adjust_screen_size(SCREEN_WIDTH), adjust_screen_size(SCREEN_HEIGHT), hDesktopDC, SCREEN_X, SCREEN_Y, SRCCOPY) == FALSE)
@@ -915,18 +1036,12 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 		}
 	}
 
-	if (mouseMove[0] != 0)
+	if (shape != NULL)
 	{
-		CURSORINFO info = { 0 };
-		int hotX, hotY, cw, ch;
-		info.cbSize = sizeof(info);
-		if (GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) != 0 && cursor_metrics(info.hCursor, &hotX, &hotY, &cw, &ch) == 0)
-		{
-			// DrawIconEx() applies the cursor's masks and alpha to the captured pixels, as Windows does on the screen.
-			// A size of 0 is the cursor's own size, and a scaled picture gets the cursor scaled with it.
-			int scaledCursor = (SCALING_FACTOR != 1024);
-			DrawIconEx(hCaptureDC, cursor_scale(mouseMove[1] - hotX), cursor_scale(mouseMove[2] - hotY), info.hCursor, scaledCursor ? cursor_size(cw) : 0, scaledCursor ? cursor_size(ch) : 0, 0, NULL, DI_NORMAL);
-		}
+		// DrawIconEx() applies the cursor's masks and alpha to the captured pixels, as Windows does on the screen.
+		// A size of 0 is the cursor's own size, and a scaled picture gets the cursor scaled with it.
+		int scaledCursor = (SCALING_FACTOR != 1024);
+		DrawIconEx(hCaptureDC, cursor_scale(mouseMove[1] - hotX), cursor_scale(mouseMove[2] - hotY), shape, scaledCursor ? cursor_size(cw) : 0, scaledCursor ? cursor_size(ch) : 0, 0, NULL, DI_NORMAL);
 	}
 
 	ZeroMemory(&bmpInfo, sizeof(BITMAPINFO));
@@ -951,7 +1066,7 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 
 	if (bmpInfo.bmiHeader.biSizeImage <= 0)
 	{
-		bmpInfo.bmiHeader.biSizeImage = bmpInfo.bmiHeader.biWidth * abs(bmpInfo.bmiHeader.biHeight) * (bmpInfo.bmiHeader.biBitCount + 7) / 8;
+		bmpInfo.bmiHeader.biSizeImage = bmpInfo.bmiHeader.biWidth * abs(bmpInfo.bmiHeader.biHeight) * ((bmpInfo.bmiHeader.biBitCount + 7) / 8);
 	}
 
 	PIXEL_SIZE = bmpInfo.bmiHeader.biBitCount / 8;
@@ -966,6 +1081,13 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 
 	bmpInfo.bmiHeader.biCompression = BI_RGB;
 	if (GetDIBits(hDesktopDC, hCapturedBitmap, 0, bmpInfo.bmiHeader.biHeight, captureBuffer, &bmpInfo, DIB_RGB_COLORS) == 0) { KVMDEBUG("GetDIBits() failed", 0); return(1); }
+
+	// The bitmap and the buffer hold the same whole frame now, so the next captures can be partial
+	gdiSinceFull = 1;
+	gdiLastWasFull = 1;
+	gdiCursorShape = shape;
+	gdiCursorX = mouseMove[1];
+	gdiCursorY = mouseMove[2];
 
 	*buffer = captureBuffer;
 	*bufferSize = captureBufferSize;
