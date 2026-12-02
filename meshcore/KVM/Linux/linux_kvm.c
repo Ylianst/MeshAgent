@@ -1319,6 +1319,37 @@ static void kvm_x11_mark_tiles(unsigned char *tiles, int x, int y, int w, int h)
 	for (r = r0; r <= r1; r++) { memset(tiles + (size_t)r * cols + c0, 1, (size_t)(c1 - c0 + 1)); }
 }
 
+// In all-displays mode the X screen is the box around every monitor, and nothing repaints the parts no monitor shows.
+// Windows dragged across them leave their pixels there, so those parts are sent black.
+static void kvm_x11_blank_uncovered(XImage *img)
+{
+	int bpp = img->bits_per_pixel / 8, y, i, j;
+	if (SCREEN_SEL != 0 || g_monitor_count < 2 || bpp < 1) { return; }
+	for (y = 0; y < img->height; ++y)
+	{
+		int x0[KVM_MAX_MONITORS], x1[KVM_MAX_MONITORS], n = 0, x = 0;
+		char *row = img->data + (ptrdiff_t)y * img->bytes_per_line;
+
+		// The monitors this row crosses, as column spans sorted by their left edge
+		for (i = 0; i < g_monitor_count; ++i)
+		{
+			if (y < g_monitors[i].y || y >= g_monitors[i].y + g_monitors[i].height) { continue; }
+			for (j = n; j > 0 && x0[j - 1] > g_monitors[i].x; --j) { x0[j] = x0[j - 1]; x1[j] = x1[j - 1]; }
+			x0[j] = g_monitors[i].x;
+			x1[j] = g_monitors[i].x + g_monitors[i].width;
+			++n;
+		}
+
+		// Every gap between those spans, and after the last one, is cleared
+		for (i = 0; i <= n; ++i)
+		{
+			int end = (i < n && x0[i] < img->width) ? x0[i] : img->width;
+			if (end > x) { memset(row + (ptrdiff_t)x * bpp, 0, (size_t)(end - x) * bpp); }
+			if (i < n && x1[i] > x) { x = x1[i]; }
+		}
+	}
+}
+
 // Detaches and frees the shared memory image of the capture
 static void kvm_x11_image_release(Display *display, XImage **image, XShmSegmentInfo *shminfo)
 {
@@ -1747,6 +1778,7 @@ void* kvm_server_mainloop_x11(void* parm)
 				CAPTURE_X,
 				CAPTURE_Y,
 				AllPlanes);
+			kvm_x11_blank_uncovered(image);
 		}
 
 		if (image == NULL) {
