@@ -543,6 +543,20 @@ void kvm_send_resolution()
 	kvm_slave_send(buffer, sizeof(buffer));
 }
 
+// Tells the viewer to hide its own pointer when the captured picture already has the pointer in it.
+// Sent only when it differs from the last cursor type sent. A viewer join clears sentCursor, so it goes out again.
+void kvm_send_pointer_in_frame(int inFrame)
+{
+	char buffer[8];
+	int cursor = inFrame ? KVM_MouseCursor_NONE : KVM_MouseCursor_ARROW;
+	if (cursor == sentCursor) { return; }
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_MOUSE_CURSOR);	// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)5);						// Write the size
+	buffer[4] = (char)cursor;																	// Cursor Type
+	kvm_slave_send(buffer, 5);
+	sentCursor = cursor;
+}
+
 void kvm_send_display()
 {
 	char buffer[6];

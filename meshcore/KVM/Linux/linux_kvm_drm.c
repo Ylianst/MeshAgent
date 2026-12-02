@@ -137,6 +137,9 @@ static int kvm_drm_load_libdrm(void)
 #ifndef DRM_PLANE_TYPE_PRIMARY
 #define DRM_PLANE_TYPE_PRIMARY 1
 #endif
+#ifndef DRM_PLANE_TYPE_CURSOR
+#define DRM_PLANE_TYPE_CURSOR 2
+#endif
 
 // Lets linux_kvm_drm_egl.c reach libdrm through the single dlopen here.
 int kvm_drm_prime_handle_to_fd(int fd, unsigned int handle, unsigned int flags, int *prime_fd)
@@ -285,6 +288,7 @@ extern int g_enableEvents;
 
 extern void kvm_send_error(char *msg);
 extern void kvm_send_resolution();
+extern void kvm_send_pointer_in_frame(int inFrame);
 extern void kvm_update_scaled_size();
 extern int kvm_scaling_changed();
 extern void kvm_scaling_fallback();
@@ -1706,6 +1710,39 @@ static uint32_t kvm_drm_find_plane_prop(int fd, uint32_t plane_id, const char *n
 	}
 	drmModeFreeObjectProperties(props);
 	return prop_id;
+}
+
+// Without a cursor plane for this CRTC the compositor draws the pointer into the frame that is captured
+static int kvm_drm_has_cursor_plane(int fd, int crtc_index)
+{
+	drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
+	uint32_t i;
+	int found = 0;
+	if (pres == NULL) { return 1; } // Counts as a cursor plane, so the viewer keeps its own pointer
+	for (i = 0; i < pres->count_planes && !found; ++i)
+	{
+		drmModePlane *plane = drmModeGetPlane(fd, pres->planes[i]);
+		uint64_t type = 0;
+		if (plane == NULL) { continue; }
+		if ((plane->possible_crtcs & (1u << (uint32_t)crtc_index)) != 0 &&
+			kvm_drm_find_plane_prop(fd, plane->plane_id, "type", &type) != 0 && type == DRM_PLANE_TYPE_CURSOR) { found = 1; }
+		drmModeFreePlane(plane);
+	}
+	drmModeFreePlaneResources(pres);
+	return found;
+}
+
+// 1 when an output has no cursor plane, so the pointer is in the picture and the viewer hides its own
+static int kvm_drm_pointer_in_frame(const kvm_drm_device *devices, int deviceCount, const kvm_drm_output *outputs, int outputCount)
+{
+	int i;
+	for (i = 0; i < outputCount; ++i)
+	{
+		int di = outputs[i].device_index;
+		if (di < 0 || di >= deviceCount || devices[di].fd < 0 || outputs[i].crtc_index < 0) { continue; }
+		if (!kvm_drm_has_cursor_plane(devices[di].fd, outputs[i].crtc_index)) { return 1; }
+	}
+	return 0;
 }
 
 // Re-read the current value of a known property id on a plane.
@@ -3200,6 +3237,7 @@ void *kvm_server_mainloop_drm(void *parm)
 	}
 	kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
 	kvm_drm_update_tile_geometry();
+	int pointerInFrame = kvm_drm_pointer_in_frame(devices, deviceCount, outputs, outputCount);
 
 	while (!g_shutdown)
 	{
@@ -3314,6 +3352,7 @@ void *kvm_server_mainloop_drm(void *parm)
 						outputCount = refreshedCount;
 						layout = refreshedLayout;
 						kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
+						pointerInFrame = kvm_drm_pointer_in_frame(devices, deviceCount, outputs, outputCount);
 						forceTileReset = 1;
 						displayListSent = 0;
 						// Keep each device's EGL context across a layout change (same GPU; the convert
@@ -3356,6 +3395,9 @@ void *kvm_server_mainloop_drm(void *parm)
 			desktopRgbBuffer = tmp;
 			desktopRgbBufferSize = desktopRgbSize;
 		}
+
+		// Only goes out when it differs from the last cursor type sent, which a joining viewer clears
+		kvm_send_pointer_in_frame(pointerInFrame);
 
 		// With one output that fills the captured screen, a 4 byte per pixel frame goes to the tile code as it is.
 		// Not while MESH_KVM_DRM_DUMP is set, because the dump reads the composed RGB24 desktop.
