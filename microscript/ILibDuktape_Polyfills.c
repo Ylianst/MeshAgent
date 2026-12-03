@@ -158,7 +158,19 @@ duk_ret_t ILibDuktape_Polyfills_Buffer_toString(duk_context *ctx)
 		else
 		{
 			char *end = (char*)memchr(buffer, 0, bufferLen);
-			duk_push_lstring(ctx, buffer, end == NULL ? bufferLen : (duk_size_t)(end - buffer));
+			duk_size_t len = end == NULL ? bufferLen : (duk_size_t)(end - buffer);
+			unsigned char first = (unsigned char)buffer[0];
+			if (first == 0x80 || first == 0x81 || first == 0x82 || first == 0xFF)
+			{
+				// Duktape makes a string that starts with these bytes a Symbol; a stream read split inside a UTF-8 character does.
+				duk_push_string(ctx, "\xEF\xBF\xBD");
+				duk_push_lstring(ctx, buffer + 1, len - 1);
+				duk_concat(ctx, 2);
+			}
+			else
+			{
+				duk_push_lstring(ctx, buffer, len);
+			}
 		}
 	}
 	else
