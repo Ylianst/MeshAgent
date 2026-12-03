@@ -173,10 +173,11 @@ void tile_frame_from_rgbx(struct tileFrame_t *frame, const unsigned char *pixels
 
 // Marks the tiles that differ from the reference frame, and copies the parts that differ, so the reference holds the frame afterwards.
 // Compared a pixel row at a time in memory order because tile by tile measured 6.2 against 1.05 ms per 1080p frame on a Cortex-A76.
-// Exact, where the hash it replaces could miss a change.
-void tile_start_pass(const struct tileFrame_t *frame)
+// Exact, where the hash it replaces could miss a change. Returns the number of tiles to send.
+int tile_start_pass(const struct tileFrame_t *frame)
 {
 	int all = __atomic_exchange_n(&tileRefreshPending, 0, __ATOMIC_SEQ_CST);
+	int changed = 0;
 	size_t bpp = (size_t)frame->bytesPerPixel;
 	size_t refStride = (size_t)frame->width * bpp;
 	size_t len = (size_t)TILE_WIDTH * bpp;
@@ -191,7 +192,7 @@ void tile_start_pass(const struct tileFrame_t *frame)
 	{
 		for (row = 0; row < TILE_HEIGHT_COUNT; row++) { for (col = 0; col < TILE_WIDTH_COUNT; col++) { g_tileInfo[row][col].flag = TILE_DONE; } }
 		tile_request_refresh();
-		return;
+		return(0);
 	}
 
 #ifdef KVM_ALL_TILES
@@ -218,7 +219,7 @@ void tile_start_pass(const struct tileFrame_t *frame)
 			if (all) { tiles[col].stale = 1; }
 			tiles[col].flag = tiles[col].stale ? TILE_CHANGED : TILE_DONE;
 		}
-		if (refFrame == NULL) { continue; } // Without a reference every tile stays stale and is sent, which costs data but loses nothing
+		if (refFrame == NULL) { changed += TILE_WIDTH_COUNT; continue; } // Without a reference every tile stays stale and is sent, which costs data but loses nothing
 
 		ref = refFrame + (size_t)row * TILE_HEIGHT * refStride;
 		rows = frame->height - row * TILE_HEIGHT;
@@ -235,8 +236,13 @@ void tile_start_pass(const struct tileFrame_t *frame)
 				tiles[col].flag = TILE_CHANGED;
 			}
 		}
-		for (col = 0; col < TILE_WIDTH_COUNT; col++) { tiles[col].stale = 0; }
+		for (col = 0; col < TILE_WIDTH_COUNT; col++)
+		{
+			tiles[col].stale = 0;
+			if (tiles[col].flag == TILE_CHANGED) { changed++; }
+		}
 	}
+	return(changed);
 }
 
 // Encodes the changed tile at the given location together with its changed neighbours.

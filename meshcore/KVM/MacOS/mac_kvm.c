@@ -187,6 +187,7 @@ static CGDirectDisplayID g_displaySel = 0;				// The display the viewer chose, 0
 static int g_displayAll = 0;							// 1 when the viewer chose all displays, which are captured as one picture while there is more than one
 static volatile int g_displaySelTarget = -1;			// A choice from the viewer that the frame loop has not taken over yet, -1 for none
 static volatile int g_displayListWanted = 0;
+static volatile int g_frameWake = 0;					// A viewer command that changes the picture arrived, so a long wait on a still screen ends
 static struct kvmArea_t g_areas[KVM_MAX_DISPLAYS];		// Where each display lies in the picture of all displays
 static int g_areaCount = 0;								// 0 while a single display is captured
 static double g_displayOriginX = 0;						// The captured corner in global points, which the mouse position is counted from
@@ -662,6 +663,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 		case MNG_KVM_KEY_UNICODE: // Unicode Key
 			if (size != 7) break;
 			KeyActionUnicode(((((unsigned char)block[5]) << 8) + ((unsigned char)block[6])), block[4]);
+			g_frameWake = 1;
 			break;
 		case MNG_KVM_INPUT_LOCK:
 		{
@@ -687,6 +689,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 			// post CGEvents.
 			if (size != 6) { break; }
 			KeyAction(block[5], block[4]);
+			g_frameWake = 1;
 			break;
 		}
 		case MNG_KVM_MOUSE: // Mouse
@@ -706,6 +709,8 @@ int kvm_server_inputdata(char* block, int blocklen)
 				// The position is inside the captured picture, and events are posted in global points, which start at the main display's corner
 				MouseAction(x + g_displayOriginX, y + g_displayOriginY, (int)(unsigned char)(block[5]), w);
 				kvm_cursor_moved();
+				// A button or the wheel changes the screen, a mouse that only moves does not
+				if (block[5] != 0 || w != 0) { g_frameWake = 1; }
 			}
 			break;
 		}
@@ -716,6 +721,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 			if (size >= 8) { int ns = ((int)ntohs(ILibUnaligned_Read16(block + 6))); if (ns >= 64 && ns <= 4096) g_viewerScaling = ns; }
 			if (size >= 6) { set_tile_compression((int)block[4], (int)block[5]); }
 			COMPRESSION_RATIO = 100;
+			g_frameWake = 1;
 			break;
 		}
 		case MNG_KVM_REFRESH: // Refresh
@@ -724,6 +730,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 
 			if (size != 4) break;
 			tile_request_refresh();
+			g_frameWake = 1;
 			break;
 		}
 		case MNG_KVM_PAUSE: // Pause
@@ -741,11 +748,13 @@ int kvm_server_inputdata(char* block, int blocklen)
 		{
 			// The frame loop owns the list of displays, so it sends the answer
 			g_displayListWanted = 1;
+			g_frameWake = 1;
 			break;
 		}
 		case MNG_KVM_SET_DISPLAY:
 		{
 			if (size >= 6) { g_displaySelTarget = (int)ntohs(ILibUnaligned_Read16(block + 4)); }
+			g_frameWake = 1;
 			break;
 		}
 	}
@@ -893,22 +902,22 @@ static int kvm_session_left_console(void)
 	return(!kvm_session_on_console());
 }
 
-// Encodes and sends the tiles that changed in the frame
-static void kvm_send_tiles(const struct tileFrame_t *frame)
+// Encodes and sends the tiles that changed in the frame, and returns how many changed
+static int kvm_send_tiles(const struct tileFrame_t *frame)
 {
-	int x, y;
+	int x, y, changed;
 	long long tilesize = 0;
 	void *buf = NULL;
 
 	KvmDebugLog("...Enter for loop\n");
-	tile_start_pass(frame);
+	changed = tile_start_pass(frame);
 
 	for (y = 0; y < TILE_HEIGHT_COUNT; y++)
 	{
 		for (x = 0; x < TILE_WIDTH_COUNT; x++)
 		{
 			if (!g_shutdown && (g_pause)) { usleep(100000); g_pause = 0; } //HACK: Change this
-			if (g_shutdown) { return; }
+			if (g_shutdown) { return(changed); }
 			if (g_tileInfo[y][x].flag != TILE_CHANGED) { continue; }
 
 			getTileAt(TILE_WIDTH * x, TILE_HEIGHT * y, &buf, &tilesize, frame, y, x);
@@ -919,12 +928,71 @@ static void kvm_send_tiles(const struct tileFrame_t *frame)
 				// The rest of the frame is not encoded for a connection that is gone. A user session exits and can be spawned again.
 				// A -kvmagent waits for its next connection, and sends the whole screen should this one still be there.
 				if (KVM_AGENT_FD == -1) { g_shutdown = 1; } else { tile_request_refresh(); }
-				return;
+				return(changed);
 			}
 		}
 	}
 
 	KvmDebugLog("...exit for loop\n");
+	return(changed);
+}
+
+// Sends the replies, display lists and cursor shapes that are queued
+static void kvm_send_queued(void)
+{
+	char *buf;
+
+	ILibQueue_Lock(g_messageQ);
+	while (ILibQueue_IsEmpty(g_messageQ) == 0)
+	{
+		if ((buf = (char*)ILibQueue_DeQueue(g_messageQ)) != NULL)
+		{
+			KVM_SEND(buf, (int)ILibMemory_Size(buf));
+			ILibMemory_Free(buf);
+		}
+	}
+	ILibQueue_UnLock(g_messageQ);
+}
+
+#define KVM_STILL_RAMP 1000		// ms of still screen after which the frame period is KVM_STILL_PERIOD
+#define KVM_STILL_PERIOD 2000	// The longest frame period in ms on a still screen
+
+// The frame period of the capture without a stream after stillMs of still screen: the frame timer at first, twice and four times as long, then KVM_STILL_PERIOD.
+// The steps go by time, not by frames, so every frame timer reaches the longest period after KVM_STILL_RAMP.
+static uint64_t kvm_still_period(uint64_t timerMs, uint64_t stillMs)
+{
+	uint64_t period = timerMs;
+
+	if (stillMs >= KVM_STILL_RAMP) { period = KVM_STILL_PERIOD; }
+	else if (stillMs >= KVM_STILL_RAMP / 2) { period = timerMs * 4; }
+	else if (stillMs >= KVM_STILL_RAMP / 4) { period = timerMs * 2; }
+	if (period > KVM_STILL_PERIOD) { period = KVM_STILL_PERIOD; }
+	return(period < timerMs ? timerMs : period);
+}
+
+// 1 when a key, a click, the wheel or a drag was used at the machine since the last call, or a mouse button is down.
+// A mouse that only moves changes nothing, the viewer draws the pointer itself.
+static int kvm_local_screen_input(void)
+{
+	static const CGEventType types[] = { kCGEventKeyDown, kCGEventFlagsChanged, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown,
+		kCGEventLeftMouseDragged, kCGEventRightMouseDragged, kCGEventOtherMouseDragged, kCGEventScrollWheel };
+	static uint64_t lastMs = 0;
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+	double sinceMs = (double)(now - lastMs);
+	int found = 0;
+	size_t i;
+
+	if (lastMs == 0) { lastMs = now; return(0); }
+	lastMs = now;
+	if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ||
+		CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight)) { return(1); }
+	// One look at all input first, which on a machine nobody uses already says nothing happened
+	if (CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType) * 1000.0 >= sinceMs) { return(0); }
+	for (i = 0; i < sizeof(types) / sizeof(types[0]) && !found; ++i)
+	{
+		found = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, types[i]) * 1000.0 < sinceMs;
+	}
+	return(found);
 }
 
 // 1 when the display mode's pixel size or scale is no longer the one the stream was started with, read at most once a second.
@@ -972,12 +1040,12 @@ void* kvm_server_mainloop(void* param)
 {
 	uint64_t frameStartMs = 0;
 	uint64_t displaysCheckedMs = 0;
+	uint64_t stillSinceMs = 0;	// When the capture without a stream last found a change
 	int frameTimerQueue = -1;
 	int sckState = 0; // 0 not started, 1 the stream runs, -1 it failed, so CGDisplayCreateImage() is used until the next try, -2 this macOS has no stream
 	int sckIntervalMs = 0;
 	long long desktopsize = 0;
 	void *desktop = NULL;
-	void *buf = NULL;
 	int screen_num;
 	int displayAll;
 	struct sockaddr_un serveraddr;
@@ -1120,35 +1188,35 @@ kvm_next_session:
 			continue;
 		}
 
-		// Check if there are pending messages to be sent
-		ILibQueue_Lock(g_messageQ);
-		while (ILibQueue_IsEmpty(g_messageQ) == 0)
-		{
-			if ((buf = (char*)ILibQueue_DeQueue(g_messageQ)) != NULL)
-			{
-				KVM_SEND(buf, (int)ILibMemory_Size(buf));
-				ILibMemory_Free(buf);
-			}
-		}
-		ILibQueue_UnLock(g_messageQ);
+		kvm_send_queued();
 		kvm_cursor_check(g_messageQ);
 
 
 		// The frame timer is the time from one frame start to the next. Without this wait the loop captured again as soon as the tiles were sent.
 		// Waits in steps of 50 ms at most, so a new timer value, a shutdown or a new connection is noticed, and not at all while a running stream paces the frames.
 		// A kqueue timer with NOTE_CRITICAL because under launchd usleep(20000) took 66 to 95 ms and usleep(50000) 102 to 125 ms (macOS 15.8 and 26.7), this one 20.0 and 50.1 ms.
+		// Without a stream every capture costs the same whether the screen changed or not, so there the period grows on a still screen.
+		// Only what changes the picture ends that longer wait: a viewer command that does, input at the machine that does, or tiles still to be sent.
 		while (sckState != 1 && !g_shutdown && g_resetipc == 0)
 		{
 			uint64_t nowMs = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
 			uint64_t timerMs = (uint64_t)(g_viewerFrameTimer > 0 ? g_viewerFrameTimer : FRAME_RATE_TIMER);
-			uint64_t waitMs;
+			uint64_t periodMs = timerMs, waitMs;
 			struct kevent timerEvent, firedEvent;
 
-			if (frameStartMs == 0 || nowMs - frameStartMs >= timerMs) { break; }
-			waitMs = timerMs - (nowMs - frameStartMs);
+			if (sckState < 0)
+			{
+				if (__sync_lock_test_and_set(&g_frameWake, 0) || tile_pass_pending() || kvm_local_screen_input()) { stillSinceMs = nowMs; }
+				periodMs = kvm_still_period(timerMs, nowMs - stillSinceMs);
+			}
+			if (frameStartMs == 0 || nowMs - frameStartMs >= periodMs) { break; }
+			waitMs = periodMs - (nowMs - frameStartMs);
 			if (waitMs > 50) { waitMs = 50; }
 			EV_SET(&timerEvent, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS | NOTE_CRITICAL, (intptr_t)(waitMs * 1000), NULL);
 			if (frameTimerQueue < 0 || kevent(frameTimerQueue, &timerEvent, 1, &firedEvent, 1, NULL) < 0) { usleep((useconds_t)(waitMs * 1000)); }
+			// Replies and cursor shapes go out during a long wait, not with the next frame
+			kvm_send_queued();
+			kvm_cursor_check(g_messageQ);
 		}
 		if (g_shutdown) { break; }
 		if (g_resetipc != 0) { continue; }
@@ -1237,7 +1305,7 @@ kvm_next_session:
 			if (got == -2) { g_shutdown = 1; senddebug(0); continue; }
 			if (got != 0) { usleep(100000); kvm_init(); continue; }
 			tile_frame_from_rgbx(&frame, (const unsigned char *)desktop, (size_t)SCREEN_WIDTH * 4, SCREEN_WIDTH, SCREEN_HEIGHT);
-			kvm_send_tiles(&frame);
+			if (kvm_send_tiles(&frame) > 0) { stillSinceMs = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000; }
 			continue;
 		}
 
@@ -1270,7 +1338,7 @@ kvm_next_session:
 			{
 				struct tileFrame_t frame;
 				tile_frame_from_rgbx(&frame, (const unsigned char *)desktop, (size_t)SCREEN_WIDTH * 4, SCREEN_WIDTH, SCREEN_HEIGHT);
-				kvm_send_tiles(&frame);
+				if (kvm_send_tiles(&frame) > 0) { stillSinceMs = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000; }
 			}
 
 		}
