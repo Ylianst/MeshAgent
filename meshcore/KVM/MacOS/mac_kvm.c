@@ -179,6 +179,20 @@ int COMPRESSION_RATIO = 0;
 int FRAME_RATE_TIMER = 0;
 volatile int g_viewerFrameTimer = 0; // The viewer's frame timer, kept apart because kvm_init() sets FRAME_RATE_TIMER back to 100 after every display change
 volatile int g_viewerScaling = 1024; // The viewer's scaling, 1024 is 100%, which is the display's point size
+#define KVM_MAX_DISPLAYS KVM_SCK_MAX
+#define KVM_DISPLAY_ALL 65535
+static CGDirectDisplayID g_displays[KVM_MAX_DISPLAYS];	// The active displays without mirrors, the main one first. The viewer knows them by their place in this list, from 1
+static int g_displayCount = 0;
+static CGDirectDisplayID g_displaySel = 0;				// The display the viewer chose, 0 follows the main display
+static int g_displayAll = 0;							// 1 when the viewer chose all displays, which are captured as one picture while there is more than one
+static volatile int g_displaySelTarget = -1;			// A choice from the viewer that the frame loop has not taken over yet, -1 for none
+static volatile int g_displayListWanted = 0;
+static struct kvmArea_t g_areas[KVM_MAX_DISPLAYS];		// Where each display lies in the picture of all displays
+static int g_areaCount = 0;								// 0 while a single display is captured
+static double g_displayOriginX = 0;						// The captured corner in global points, which the mouse position is counted from
+static double g_displayOriginY = 0;
+static double g_capturePointsWide = 0;					// The points the picture covers
+static double g_capturePointsHigh = 0;
 struct tileInfo_t **g_tileInfo = NULL;
 int g_remotepause = 0;
 int g_pause = 0;
@@ -242,6 +256,141 @@ void kvm_send_resolution()
 	// Write the reply to the pipe.
 	ILibQueue_Lock(g_messageQ);
 	ILibQueue_EnQueue(g_messageQ, buffer);
+	ILibQueue_UnLock(g_messageQ);
+}
+
+// Reads the active displays into list and returns their number. A mirror shows the picture of its source, so only the source is offered
+static int kvm_displays_list(CGDirectDisplayID *list)
+{
+	CGDirectDisplayID all[KVM_MAX_DISPLAYS];
+	uint32_t n = 0, i;
+	int count = 0;
+
+	if (CGGetActiveDisplayList(KVM_MAX_DISPLAYS, all, &n) != kCGErrorSuccess) { return(0); }
+	for (i = 0; i < n; ++i)
+	{
+		if (CGDisplayMirrorsDisplay(all[i]) == kCGNullDirectDisplay) { list[count++] = all[i]; }
+	}
+	return(count);
+}
+
+// Takes over the displays there are now. Returns 1 when they differ from the ones the viewer was told about
+static int kvm_displays_read(void)
+{
+	CGDirectDisplayID now[KVM_MAX_DISPLAYS];
+	int count = kvm_displays_list(now);
+	int changed = (count != g_displayCount) || memcmp(now, g_displays, (size_t)count * sizeof(CGDirectDisplayID)) != 0;
+
+	memcpy(g_displays, now, (size_t)count * sizeof(CGDirectDisplayID));
+	g_displayCount = count;
+	return(changed);
+}
+
+// The display to capture: the one the viewer chose while it is connected, else the main display
+static CGDirectDisplayID kvm_display_current(void)
+{
+	if (g_displaySel != 0 && CGDisplayIsActive(g_displaySel)) { return(g_displaySel); }
+	g_displaySel = 0;
+	return(CGMainDisplayID());
+}
+
+// 1 when all displays are captured as one picture. With a single display left that is the same as capturing it alone, which needs no copy
+static int kvm_display_all(void)
+{
+	return(g_displayAll && g_displayCount > 1);
+}
+
+// Places the displays in one picture as they are arranged, at the viewer's scaling of their points, and returns how many there are.
+// Like a single display, none is sent with more pixels than it has, so the scaling is limited by the display with the fewest pixels per point.
+static int kvm_areas_layout(struct kvmArea_t *areas, int *width, int *height, CGRect *all)
+{
+	CGRect u = CGRectNull, r[KVM_MAX_DISPLAYS];
+	double s = g_viewerScaling / 1024.0;
+	int i;
+
+	memset(areas, 0, KVM_MAX_DISPLAYS * sizeof(struct kvmArea_t));
+	for (i = 0; i < g_displayCount; ++i)
+	{
+		CGDisplayModeRef mode;
+		r[i] = CGDisplayBounds(g_displays[i]);
+		u = CGRectUnion(u, r[i]);
+		// The mode's pixels are not turned with a rotated display, so the longer sides are compared
+		if ((mode = CGDisplayCopyDisplayMode(g_displays[i])) != NULL)
+		{
+			size_t pw = CGDisplayModeGetPixelWidth(mode), ph = CGDisplayModeGetPixelHeight(mode);
+			double pixels = (double)(pw > ph ? pw : ph);
+			double points = r[i].size.width > r[i].size.height ? r[i].size.width : r[i].size.height;
+			if (points > 0 && pixels > 0 && pixels / points < s) { s = pixels / points; }
+			CGDisplayModeRelease(mode);
+		}
+	}
+	for (i = 0; i < g_displayCount; ++i)
+	{
+		// From the rounded edges, so displays that touch also touch in the picture
+		int x0 = (int)((r[i].origin.x - u.origin.x) * s), x1 = (int)((CGRectGetMaxX(r[i]) - u.origin.x) * s);
+		int y0 = (int)((r[i].origin.y - u.origin.y) * s), y1 = (int)((CGRectGetMaxY(r[i]) - u.origin.y) * s);
+		areas[i].display = g_displays[i];
+		areas[i].x = x0;
+		areas[i].y = y0;
+		areas[i].width = x1 > x0 ? x1 - x0 : 1;
+		areas[i].height = y1 > y0 ? y1 - y0 : 1;
+	}
+	*width = (int)(u.size.width * s);
+	*height = (int)(u.size.height * s);
+	if (*width < 1) { *width = 1; }
+	if (*height < 1) { *height = 1; }
+	*all = u;
+	return(g_displayCount);
+}
+
+// 1 when the displays are no longer placed as in the picture that is sent, read at most once a second
+static int kvm_areas_changed(void)
+{
+	static uint64_t lastCheck = 0;
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+	struct kvmArea_t areas[KVM_MAX_DISPLAYS];
+	int width, height, count;
+	CGRect all;
+
+	if (now - lastCheck < 1000) { return(0); }
+	lastCheck = now;
+	count = kvm_areas_layout(areas, &width, &height, &all);
+	return(count != g_areaCount || width != SCREEN_WIDTH || height != SCREEN_HEIGHT || all.origin.x != g_displayOriginX || all.origin.y != g_displayOriginY ||
+		memcmp(areas, g_areas, sizeof(areas)) != 0);
+}
+
+// Sends the displays as Windows does: MNG_KVM_DISPLAY_INFO with the place and size of each in points, then MNG_KVM_GET_DISPLAYS with KVM_DISPLAY_ALL, their numbers and the one that is captured.
+// A single display is sent as an empty list, so the viewer offers no choice.
+static void kvm_send_display_list(void)
+{
+	int i, sel = 0, listed = g_displayCount > 1 ? g_displayCount + 1 : 0;
+	int infoSize = 4 + g_displayCount * 10, listSize = 8 + listed * 2;
+	unsigned short *info = (unsigned short*)ILibMemory_SmartAllocate(infoSize);
+	unsigned short *list = (unsigned short*)ILibMemory_SmartAllocate(listSize);
+
+	info[0] = htons((unsigned short)MNG_KVM_DISPLAY_INFO);
+	info[1] = htons((unsigned short)infoSize);
+	list[0] = htons((unsigned short)MNG_KVM_GET_DISPLAYS);
+	list[1] = htons((unsigned short)listSize);
+	list[2] = htons((unsigned short)listed);
+	if (listed) { list[3] = htons((unsigned short)KVM_DISPLAY_ALL); }
+	for (i = 0; i < g_displayCount; ++i)
+	{
+		CGRect r = CGDisplayBounds(g_displays[i]);
+		info[2 + i * 5] = htons((unsigned short)(i + 1));
+		info[3 + i * 5] = htons((unsigned short)(int)r.origin.x);
+		info[4 + i * 5] = htons((unsigned short)(int)r.origin.y);
+		info[5 + i * 5] = htons((unsigned short)(int)r.size.width);
+		info[6 + i * 5] = htons((unsigned short)(int)r.size.height);
+		if (listed) { list[4 + i] = htons((unsigned short)(i + 1)); }
+		if (g_displays[i] == SCREEN_NUM) { sel = i + 1; }
+	}
+	if (g_areaCount > 0) { sel = KVM_DISPLAY_ALL; }
+	list[3 + listed] = htons((unsigned short)(listed ? sel : 0));
+
+	ILibQueue_Lock(g_messageQ);
+	if (g_displayCount > 0) { ILibQueue_EnQueue(g_messageQ, info); } else { ILibMemory_Free(info); }
+	ILibQueue_EnQueue(g_messageQ, list);
 	ILibQueue_UnLock(g_messageQ);
 }
 
@@ -396,16 +545,25 @@ static int kvm_sent_size(int pixels)
 
 // Takes the display's size in pixels, then sets the size that is sent, the tiles and the viewer's resolution.
 // At a scaling of 100% a Retina display is sent at its point size, a quarter of the pixels to compare, encode and send.
+static int kvm_init_sent(void);
 static int kvm_init_size(int width, int height)
 {
-	ILibCriticalLogFilename = "KVMSlave.log";
-
 	CAPTURE_WIDTH = width;
 	CAPTURE_HEIGHT = height;
 	SCREEN_SCALE = kvm_display_scale(width);
 	SCREEN_SCALING = g_viewerScaling;
 	SCREEN_WIDTH = kvm_sent_size(width);
 	SCREEN_HEIGHT = kvm_sent_size(height);
+	g_capturePointsWide = CAPTURE_WIDTH / SCREEN_SCALE;
+	g_capturePointsHigh = CAPTURE_HEIGHT / SCREEN_SCALE;
+	return(kvm_init_sent());
+}
+
+// Sets the tiles for the size that is sent and tells the viewer the resolution
+static int kvm_init_sent(void)
+{
+	ILibCriticalLogFilename = "KVMSlave.log";
+
 	// Some magic numbers.
 	TILE_WIDTH = 32;
 	TILE_HEIGHT = 32;
@@ -436,9 +594,36 @@ static int kvm_init_size(int width, int height)
 int kvm_init()
 {
 	CGDisplayModeRef mode;
+	CGRect bounds;
 	int width, height;
 
-	SCREEN_NUM = CGMainDisplayID();
+	kvm_displays_read();
+	if (kvm_display_all())
+	{
+		SCREEN_NUM = CGMainDisplayID();
+		g_areaCount = kvm_areas_layout(g_areas, &SCREEN_WIDTH, &SCREEN_HEIGHT, &bounds);
+		g_displayOriginX = bounds.origin.x;
+		g_displayOriginY = bounds.origin.y;
+		g_capturePointsWide = bounds.size.width;
+		g_capturePointsHigh = bounds.size.height;
+		// The picture is captured at the size that is sent, so the display mode checks of a single display do not apply
+		CAPTURE_WIDTH = SCREEN_WIDTH;
+		CAPTURE_HEIGHT = SCREEN_HEIGHT;
+		SCREEN_SCALE = 1;
+		SCREEN_SCALING = g_viewerScaling;
+		kvm_send_display_list();
+		g_displayListWanted = 0;
+		return(kvm_init_sent());
+	}
+
+	g_areaCount = 0;
+	SCREEN_NUM = kvm_display_current();
+	bounds = CGDisplayBounds(SCREEN_NUM);
+	g_displayOriginX = bounds.origin.x;
+	g_displayOriginY = bounds.origin.y;
+	// The viewer gets the displays with every new size, which also tells it the display that is captured now
+	kvm_send_display_list();
+	g_displayListWanted = 0;
 	if ((mode = CGDisplayCopyDisplayMode(SCREEN_NUM)) != NULL)
 	{
 		width = (int)CGDisplayModeGetPixelWidth(mode);
@@ -512,13 +697,14 @@ int kvm_server_inputdata(char* block, int blocklen)
 			if ((size == 10 || size == 12) && SCREEN_WIDTH > 0 && SCREEN_HEIGHT > 0)
 			{
 				// The viewer's position is in the pixels that are sent, MouseAction() takes points
-				x = (double)ntohs(((unsigned short*)(block))[3]) * (CAPTURE_WIDTH / SCREEN_SCALE) / SCREEN_WIDTH;
-				y = (double)ntohs(((unsigned short*)(block))[4]) * (CAPTURE_HEIGHT / SCREEN_SCALE) / SCREEN_HEIGHT;
+				x = (double)ntohs(((unsigned short*)(block))[3]) * g_capturePointsWide / SCREEN_WIDTH;
+				y = (double)ntohs(((unsigned short*)(block))[4]) * g_capturePointsHigh / SCREEN_HEIGHT;
 				
 				if (size == 12) w = ((short)ntohs(((short*)(block))[5]));
 				
 				//printf("x:%d, y:%d, b:%d, w:%d\n", x, y, block[5], w);
-				MouseAction(x, y, (int)(unsigned char)(block[5]), w);
+				// The position is inside the captured picture, and events are posted in global points, which start at the main display's corner
+				MouseAction(x + g_displayOriginX, y + g_displayOriginY, (int)(unsigned char)(block[5]), w);
 				kvm_cursor_moved();
 			}
 			break;
@@ -549,6 +735,17 @@ int kvm_server_inputdata(char* block, int blocklen)
 		case MNG_KVM_FRAME_RATE_TIMER:
 		{
 			if (size >= 6) { int fr = ((int)ntohs(ILibUnaligned_Read16(block + 4))); if (fr >= 20 && fr <= 5000) g_viewerFrameTimer = fr; }
+			break;
+		}
+		case MNG_KVM_GET_DISPLAYS:
+		{
+			// The frame loop owns the list of displays, so it sends the answer
+			g_displayListWanted = 1;
+			break;
+		}
+		case MNG_KVM_SET_DISPLAY:
+		{
+			if (size >= 6) { g_displaySelTarget = (int)ntohs(ILibUnaligned_Read16(block + 4)); }
 			break;
 		}
 	}
@@ -774,6 +971,7 @@ static int kvm_sck_failed(const char *what)
 void* kvm_server_mainloop(void* param)
 {
 	uint64_t frameStartMs = 0;
+	uint64_t displaysCheckedMs = 0;
 	int frameTimerQueue = -1;
 	int sckState = 0; // 0 not started, 1 the stream runs, -1 it failed, so CGDisplayCreateImage() is used until the next try, -2 this macOS has no stream
 	int sckIntervalMs = 0;
@@ -781,6 +979,7 @@ void* kvm_server_mainloop(void* param)
 	void *desktop = NULL;
 	void *buf = NULL;
 	int screen_num;
+	int displayAll;
 	struct sockaddr_un serveraddr;
 
 	// The thread keeps the QoS it was started with unless a build sets KVM_QOS_CLASS
@@ -881,6 +1080,11 @@ kvm_next_session:
 			close(KVM_AGENT_FD);
 
 			SCREEN_HEIGHT = SCREEN_WIDTH = CAPTURE_HEIGHT = CAPTURE_WIDTH = 0;
+			// The next viewer starts on the main display
+			g_displaySel = 0;
+			g_displayAll = 0;
+			g_displaySelTarget = -1;
+			g_displayListWanted = 0;
 
 			char stmp[255];
 			int stmpLen = sprintf_s(stmp, sizeof(stmp), "Waiting for NEXT DomainSocket, TILE_HEIGHT_COUNT=%d, TILE_WIDTH_COUNT=%d\n", TILE_HEIGHT_COUNT, TILE_WIDTH_COUNT);
@@ -950,7 +1154,24 @@ kvm_next_session:
 		if (g_resetipc != 0) { continue; }
 		frameStartMs = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
 
-		screen_num = CGMainDisplayID();
+		// The viewer chooses a display by its place in the list it got, or KVM_DISPLAY_ALL. Any other number gives the main display
+		{
+			int target = __sync_lock_test_and_set(&g_displaySelTarget, -1);
+			if (target >= 0)
+			{
+				g_displayAll = (target == KVM_DISPLAY_ALL);
+				g_displaySel = (target >= 1 && target <= g_displayCount) ? g_displays[target - 1] : 0;
+				g_displayListWanted = 1;
+			}
+		}
+		// A display that was connected or removed is noticed within a second, and the viewer gets the new list
+		if (frameStartMs - displaysCheckedMs >= 1000)
+		{
+			displaysCheckedMs = frameStartMs;
+			if (kvm_displays_read()) { g_displayListWanted = 1; }
+		}
+		displayAll = kvm_display_all();
+		screen_num = displayAll ? CGMainDisplayID() : kvm_display_current();
 
 		if (screen_num == 0) { g_shutdown = 1; senddebug(-2); break; }
 		
@@ -959,19 +1180,25 @@ kvm_next_session:
 
 		// The size is checked before the stream starts, and not during the fallback, which takes it from the captured image.
 		// A new scaling from the viewer sets the size again on both.
-		if (SCREEN_NUM != screen_num || g_viewerScaling != SCREEN_SCALING || (sckState >= 0 && kvm_display_size_changed(screen_num)))
+		if (SCREEN_NUM != screen_num || displayAll != (g_areaCount > 0) || g_viewerScaling != SCREEN_SCALING ||
+			(displayAll ? kvm_areas_changed() : (sckState >= 0 && kvm_display_size_changed(screen_num))))
 		{
 			if (sckState == 1) { kvm_sck_stop(); sckState = 0; }
 			kvm_init();
 			continue;
 		}
+		if (__sync_lock_test_and_set(&g_displayListWanted, 0)) { kvm_send_display_list(); }
 
 		// The stream paces the frames and delivers only changed ones, so a still screen costs no capture and no tile check
 		if (sckState == -1 && frameStartMs >= g_sckRetryAtMs) { sckState = 0; }
 		if (sckState == 0)
 		{
 			sckIntervalMs = g_viewerFrameTimer > 0 ? g_viewerFrameTimer : FRAME_RATE_TIMER;
-			if (kvm_sck_start(screen_num, SCREEN_WIDTH, SCREEN_HEIGHT, sckIntervalMs) != 0) { sckState = kvm_sck_failed("did not start"); }
+			struct kvmArea_t one = { screen_num, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT };
+			if ((g_areaCount > 0 ? kvm_sck_start(g_areas, g_areaCount, SCREEN_WIDTH, SCREEN_HEIGHT, sckIntervalMs) : kvm_sck_start(&one, 1, SCREEN_WIDTH, SCREEN_HEIGHT, sckIntervalMs)) != 0)
+			{
+				sckState = kvm_sck_failed("did not start");
+			}
 			else
 			{
 				if (g_sckRetryWaitS != 0) { ILIBLOGMESSAGEX("KVM: the ScreenCaptureKit stream runs again\n"); }
@@ -998,6 +1225,19 @@ kvm_next_session:
 			// A still screen gives no new frame, so a viewer's refresh and tiles whose encode failed are sent from the last one
 			if (got == 0 && tile_pass_pending()) { got = kvm_sck_last_frame(&frame); }
 			if (got > 0) { kvm_send_tiles(&frame); }
+			continue;
+		}
+
+		if (g_areaCount > 0)
+		{
+			struct tileFrame_t frame;
+			int got = getScreenBufferAreas((unsigned char **)&desktop, &desktopsize, g_areas, g_areaCount);
+
+			// As with one display, a capture that fails while the display is there means the session left the screen
+			if (got == -2) { g_shutdown = 1; senddebug(0); continue; }
+			if (got != 0) { usleep(100000); kvm_init(); continue; }
+			tile_frame_from_rgbx(&frame, (const unsigned char *)desktop, (size_t)SCREEN_WIDTH * 4, SCREEN_WIDTH, SCREEN_HEIGHT);
+			kvm_send_tiles(&frame);
 			continue;
 		}
 

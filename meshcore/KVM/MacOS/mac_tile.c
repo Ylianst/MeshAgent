@@ -357,6 +357,43 @@ int getScreenBuffer(unsigned char **desktop, long long *desktopsize, CGImageRef 
 }
 
 
+// Draws every display at its place in the picture of all displays, as RGBX rows without padding. What lies between the displays stays black.
+// Returns -1 when a display can no longer be captured because it went away, so the layout is read again, and -2 when the session left the screen.
+int getScreenBufferAreas(unsigned char **desktop, long long *desktopsize, const struct kvmArea_t *areas, int count)
+{
+	size_t stride = (size_t)SCREEN_WIDTH * 4;
+	long long need = (long long)stride * SCREEN_HEIGHT;
+	CGColorSpaceRef srgb;
+	CGContextRef ctx;
+	int i, ret = 0;
+
+	if (SCREEN_WIDTH <= 0 || SCREEN_HEIGHT <= 0) { return -1; }
+	if (*desktopsize != need)
+	{
+		free(*desktop);
+		*desktop = (unsigned char *)malloc((size_t)need);
+		*desktopsize = (*desktop != NULL) ? need : 0;
+		if (*desktop == NULL) { return -1; }
+	}
+	memset(*desktop, 0, (size_t)need);
+
+	srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	ctx = CGBitmapContextCreate(*desktop, (size_t)SCREEN_WIDTH, (size_t)SCREEN_HEIGHT, 8, stride, srgb, kCGImageAlphaNoneSkipLast);
+	CGColorSpaceRelease(srgb);
+	if (ctx == NULL) { return -1; }
+	CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+	for (i = 0; i < count && ret == 0; ++i)
+	{
+		CGImageRef image = CGDisplayCreateImage(areas[i].display);
+		if (image == NULL) { ret = CGDisplayIsActive(areas[i].display) ? -2 : -1; continue; }
+		// The context counts from the bottom row, the areas from the top
+		CGContextDrawImage(ctx, CGRectMake(areas[i].x, SCREEN_HEIGHT - areas[i].y - areas[i].height, areas[i].width, areas[i].height), image);
+		CGImageRelease(image);
+	}
+	CGContextRelease(ctx);
+	return ret;
+}
+
 // Set the compression quality
 void set_tile_compression(int type, int level)
 {

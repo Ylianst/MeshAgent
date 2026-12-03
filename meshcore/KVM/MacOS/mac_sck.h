@@ -26,21 +26,26 @@ limitations under the License.
 #endif
 
 struct tileFrame_t;
+struct kvmArea_t;
+
+// The most displays that are captured at once
+#define KVM_SCK_MAX 16
 
 // 0 before macOS 12.3, which has no ScreenCaptureKit
 int kvm_sck_available(void);
 
-// Starts a ScreenCaptureKit stream of the display at width x height pixels, at most one frame per intervalMs, and returns 0 when it runs
-int kvm_sck_start(CGDirectDisplayID display, int width, int height, int intervalMs);
+// Starts a ScreenCaptureKit stream for each of the count areas, at most one frame per intervalMs, and returns 0 when all run.
+// The frames make up one picture of width x height pixels. A single area that is the whole picture is handed out as the stream delivers it, several are copied into the picture.
+int kvm_sck_start(const struct kvmArea_t *areas, int count, int width, int height, int intervalMs);
 
-// Changes the interval of the running stream and returns 0 when the stream took it
+// Changes the interval of the running streams and returns 0 when all took it
 int kvm_sck_set_interval(int intervalMs);
 
-// Describes the newest changed frame in *frame. Its pixels stay valid until the next take that returns 1, or kvm_sck_stop().
-// Returns 1 for a new frame, 0 when none came within timeoutMs, -1 when the stream stopped.
+// Describes the newest changed picture in *frame. Its pixels stay valid until the next take that returns 1, or kvm_sck_stop().
+// Returns 1 for a new picture, 0 when no stream had a new frame within timeoutMs, -1 when a stream stopped.
 int kvm_sck_take_frame(struct tileFrame_t *frame, int timeoutMs);
 
-// Describes the frame taken last once more, and returns 0 when there is none
+// Describes the picture taken last once more, and returns 0 when there is none
 int kvm_sck_last_frame(struct tileFrame_t *frame);
 
 void kvm_sck_stop(void);

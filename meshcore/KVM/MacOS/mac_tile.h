@@ -37,6 +37,15 @@ struct tileFrame_t {
 	J_COLOR_SPACE format;
 };
 
+// A display's place in the picture of all displays, in the pixels that are sent
+struct kvmArea_t {
+	CGDirectDisplayID display;
+	int x;
+	int y;
+	int width;
+	int height;
+};
+
 extern void tile_info_alloc(void);
 extern void tile_info_free(void);
 extern void tile_request_refresh(void);
@@ -46,6 +55,7 @@ extern void tile_start_pass(const struct tileFrame_t *frame);
 extern int adjust_screen_size(int pixles);
 extern int getTileAt(int x, int y, void** buffer, long long *bufferSize, const struct tileFrame_t *frame, int row, int col);
 extern int getScreenBuffer(unsigned char **desktop, long long *desktopsize, CGImageRef image);
+extern int getScreenBufferAreas(unsigned char **desktop, long long *desktopsize, const struct kvmArea_t *areas, int count);
 extern void set_tile_compression(int type, int level);
 
 
