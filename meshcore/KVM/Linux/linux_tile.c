@@ -239,8 +239,8 @@ int tile_scale_frame(struct tileFrame_t *frame)
 	if (SCALING_FACTOR >= 1024 || frame->pixels == NULL || frame->width <= 0 || frame->height <= 0 || dw <= 0 || dh <= 0 || tiles == 0 || (bpp != 3 && bpp != 4)) { return 0; }
 
 	// The lists are made again when the scaling or the captured size changed
-	if (kvm_scale_taps_build(&scaledTapsX, kvm_scale_span(dw, SCALING_FACTOR, frame->width), dw) != 0 ||
-		kvm_scale_taps_build(&scaledTapsY, kvm_scale_span(dh, SCALING_FACTOR, frame->height), dh) != 0) { return -1; }
+	if (kvm_scale_taps_build_factor(&scaledTapsX, dw, SCALING_FACTOR, frame->width) != 0 ||
+		kvm_scale_taps_build_factor(&scaledTapsY, dh, SCALING_FACTOR, frame->height) != 0) { return -1; }
 
 	need = (size_t)dw * (size_t)dh * (size_t)bpp;
 	whole = (scaledFrame == NULL || scaledFrameSize != need || scaledChanged == NULL || scaledChangedSize != tiles ||
