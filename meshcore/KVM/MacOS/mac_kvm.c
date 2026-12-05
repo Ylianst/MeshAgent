@@ -1596,6 +1596,9 @@ void* kvm_relay_setup(char *exePath, void *processPipeMgr, ILibKVM_WriteHandler 
 						attempt, strerror(errno), errno);
 					break;
 				}
+				// Close-on-exec, because a child started while a viewer was connected (caffeinate) kept the socket open after the agent closed it.
+				// The KVM then stayed on the old connection, and the next viewer got no picture until that child exited.
+				fcntl(fd, F_SETFD, FD_CLOEXEC);
 				struct sockaddr_un addr;
 				memset(&addr, 0, sizeof(addr));
 				addr.sun_family = AF_UNIX;
