@@ -78,6 +78,7 @@ extern int SCREEN_HEIGHT;
 extern int VSCREEN_WIDTH;
 extern int VSCREEN_HEIGHT;
 extern int g_kvmBackendDRM;
+extern int kvm_pointer_to_axis(int x, int y, int *axisX, int *axisY);
 
 static const unsigned int g_kvm_evdev_alpha_keycodes[26] = {
 	KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,
@@ -857,6 +858,7 @@ void kvm_events_evdev_mouse_action(double absX, double absY, int button, short w
 	int maxY = SCREEN_HEIGHT;
 	unsigned int mouseCode = 0;
 	int mouseValue = 0;
+	int axisX, axisY;
 
 	if (!kvm_events_evdev_is_active())
 	{
@@ -873,11 +875,17 @@ void kvm_events_evdev_mouse_action(double absX, double absY, int button, short w
 		maxY = VSCREEN_HEIGHT;
 	}
 
-	if (kvm_events_evdev_write(EV_ABS, ABS_X, kvm_events_evdev_scale_axis(x, maxX)) != 0)
+	// With fractional scaling the picture has more pixels than the compositor's layout has units, and the device spans the layout
+	if (g_kvmBackendDRM == 0 || kvm_pointer_to_axis(x, y, &axisX, &axisY) == 0)
+	{
+		axisX = kvm_events_evdev_scale_axis(x, maxX);
+		axisY = kvm_events_evdev_scale_axis(y, maxY);
+	}
+	if (kvm_events_evdev_write(EV_ABS, ABS_X, axisX) != 0)
 	{
 		return;
 	}
-	if (kvm_events_evdev_write(EV_ABS, ABS_Y, kvm_events_evdev_scale_axis(y, maxY)) != 0)
+	if (kvm_events_evdev_write(EV_ABS, ABS_Y, axisY) != 0)
 	{
 		return;
 	}

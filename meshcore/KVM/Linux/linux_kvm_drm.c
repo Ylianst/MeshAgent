@@ -137,6 +137,9 @@ static int kvm_drm_load_libdrm(void)
 #ifndef DRM_PLANE_TYPE_PRIMARY
 #define DRM_PLANE_TYPE_PRIMARY 1
 #endif
+#ifndef DRM_PLANE_TYPE_CURSOR
+#define DRM_PLANE_TYPE_CURSOR 2
+#endif
 
 // Lets linux_kvm_drm_egl.c reach libdrm through the single dlopen here.
 int kvm_drm_prime_handle_to_fd(int fd, unsigned int handle, unsigned int flags, int *prime_fd)
@@ -272,7 +275,6 @@ extern int TILE_WIDTH;
 extern int TILE_HEIGHT;
 extern int TILE_WIDTH_COUNT;
 extern int TILE_HEIGHT_COUNT;
-extern int COMPRESSION_RATIO;
 extern int FRAME_RATE_TIMER;
 extern struct tileInfo_t **g_tileInfo;
 extern int g_remotepause;
@@ -283,12 +285,15 @@ extern int master2slave[2];
 extern int slave2master[2];
 extern int CURRENT_DISPLAY_ID;
 extern int g_enableEvents;
-extern void *tilebuffer;
-extern unsigned char *jpeg_buffer;
-extern int jpeg_buffer_length;
 
 extern void kvm_send_error(char *msg);
 extern void kvm_send_resolution();
+extern void kvm_send_pointer_in_frame(int inFrame);
+extern void kvm_update_scaled_size();
+extern int kvm_scaling_changed();
+extern void kvm_scaling_fallback();
+extern int SCALED_WIDTH;
+extern int SCALED_HEIGHT;
 extern void kvm_send_display();
 extern void kvm_send_display_list();
 extern int kvm_server_inputdata(char *block, int blocklen);
@@ -408,79 +413,64 @@ static void kvm_drm_process_pending_input(void)
 	}
 }
 
-static int kvm_drm_send_dirty_tiles(const unsigned char *rgbBuffer, size_t rgbSize, char **desktopBuffer, long long *desktopBufferSize)
+// Pixel format of a frame that the tile code can take as it is, without the RGB24 conversion. DRM formats name the bytes from the low one up.
+static int kvm_drm_direct_format(uint32_t format, int gpuReadback, J_COLOR_SPACE *out)
 {
-	int r = 0;
-	int c = 0;
+#ifdef JCS_EXTENSIONS
+	if (gpuReadback) { *out = JCS_EXT_RGBX; return 1; }
+	switch (format)
+	{
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		*out = JCS_EXT_BGRX;
+		return 1;
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		*out = JCS_EXT_RGBX;
+		return 1;
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_RGBA8888:
+		*out = JCS_EXT_XBGR;
+		return 1;
+	case DRM_FORMAT_BGRX8888:
+	case DRM_FORMAT_BGRA8888:
+		*out = JCS_EXT_XRGB;
+		return 1;
+	default:
+		break;
+	}
+#endif
+	return 0;
+}
+
+// Marks the desktop tiles that the pixel rectangle touches. An output does not have to lie on the desktop's tile grid.
+static void kvm_drm_mark_desktop_tiles(unsigned char *tiles, int tw, int th, int tile, int x, int y, int w, int h)
+{
+	int c0 = x / tile, c1 = (x + w - 1) / tile, r0 = y / tile, r1 = (y + h - 1) / tile, r;
+	if (w <= 0 || h <= 0 || x < 0 || y < 0) { return; }
+	if (c1 >= tw) { c1 = tw - 1; }
+	if (r1 >= th) { r1 = th - 1; }
+	for (r = r0; r <= r1; r++) { if (c1 >= c0) { memset(tiles + (size_t)r * (size_t)tw + (size_t)c0, 1, (size_t)(c1 - c0 + 1)); } }
+}
+
+static int kvm_drm_send_dirty_tiles(const struct tileFrame_t *frame)
+{
 	int x = 0;
 	int y = 0;
 	int width = 0;
 	int height = 0;
-	int paddedWidth = 0;
-	int paddedHeight = 0;
-	size_t rowBytes = 0;
-	size_t rowPaddedBytes = 0;
-	size_t requiredSize = 0;
 
 	if (SCREEN_WIDTH <= 0 || SCREEN_HEIGHT <= 0 || TILE_WIDTH_COUNT <= 0 || TILE_HEIGHT_COUNT <= 0)
 	{
 		return 0;
 	}
 
-	rowBytes = ((size_t)SCREEN_WIDTH) * 3u;
-	requiredSize = ((size_t)SCREEN_WIDTH) * ((size_t)SCREEN_HEIGHT) * 3u;
-	if (rgbBuffer == NULL || rgbSize < requiredSize)
+	if (frame->pixels == NULL || frame->width != SCALED_WIDTH || frame->height != SCALED_HEIGHT)
 	{
 		return -1;
 	}
 
-	paddedWidth = adjust_screen_size(SCREEN_WIDTH);
-	paddedHeight = adjust_screen_size(SCREEN_HEIGHT);
-	rowPaddedBytes = ((size_t)paddedWidth) * 3u;
-	requiredSize = ((size_t)paddedWidth) * ((size_t)paddedHeight) * 3u;
-
-	if (*desktopBufferSize != (long long)requiredSize)
-	{
-		char *tmp = NULL;
-		if (*desktopBuffer != NULL)
-		{
-			free(*desktopBuffer);
-			*desktopBuffer = NULL;
-		}
-		tmp = (char *)malloc(requiredSize);
-		if (tmp == NULL) ILIBCRITICALEXIT(254);
-		*desktopBuffer = tmp;
-		*desktopBufferSize = (long long)requiredSize;
-	}
-
-	for (y = 0; y < SCREEN_HEIGHT; ++y)
-	{
-		char *dst = *desktopBuffer + (((size_t)y) * rowPaddedBytes);
-		const char *src = (const char *)rgbBuffer + (((size_t)y) * rowBytes);
-		memcpy_s(dst, rowPaddedBytes, src, rowBytes);
-		if (rowPaddedBytes > rowBytes)
-		{
-			memset(dst + rowBytes, 0, rowPaddedBytes - rowBytes);
-		}
-	}
-
-	if (paddedHeight > SCREEN_HEIGHT)
-	{
-		char *dst = *desktopBuffer + (((size_t)SCREEN_HEIGHT) * rowPaddedBytes);
-		size_t bytes = ((size_t)(paddedHeight - SCREEN_HEIGHT)) * rowPaddedBytes;
-		memset(dst, 0, bytes);
-	}
-
-	for (r = 0; r < TILE_HEIGHT_COUNT; ++r)
-	{
-		for (c = 0; c < TILE_WIDTH_COUNT; ++c)
-		{
-			g_tileInfo[r][c].flag = TILE_TODO;
-#ifdef KVM_ALL_TILES
-			g_tileInfo[r][c].crc = 0xFF;
-#endif
-		}
-	}
+	tile_start_pass(frame);
 
 	for (y = 0; y < TILE_HEIGHT_COUNT; ++y)
 	{
@@ -492,20 +482,22 @@ static int kvm_drm_send_dirty_tiles(const unsigned char *rgbBuffer, size_t rgbSi
 			height = TILE_HEIGHT * y;
 			width = TILE_WIDTH * x;
 
-			if (g_tileInfo[y][x].flag == TILE_SENT || g_tileInfo[y][x].flag == TILE_DONT_SEND)
+			if (g_tileInfo[y][x].flag != TILE_CHANGED)
 			{
 				continue;
 			}
 
-			getTileAt(width, height, &tilePacket, &tilePacketSize, *desktopBuffer, *desktopBufferSize, y, x);
+			getTileAt(width, height, &tilePacket, &tilePacketSize, frame, y, x);
 			if (tilePacket != NULL && tilePacketSize > 0)
 			{
-				if (kvm_drm_write_all(slave2master[1], (char *)tilePacket, (size_t)tilePacketSize) != 0)
+				int writeFailed;
+				jpeg_frame_write_begin();
+				writeFailed = (kvm_drm_write_all(slave2master[1], (char *)tilePacket, (size_t)tilePacketSize) != 0);
+				jpeg_frame_write_end();
+				if (writeFailed)
 				{
-					free(tilePacket);
 					return -1;
 				}
-				free(tilePacket);
 			}
 		}
 	}
@@ -526,9 +518,15 @@ typedef struct kvm_drm_output
 	int y;
 	uint32_t width;
 	uint32_t height;
+	uint32_t mode_width;	// The CRTC mode, which is the size of the scanout buffer
+	uint32_t mode_height;
+	int lx;	// The compositor's logical rectangle, which differs from x, y, width and height with fractional scaling
+	int ly;
+	int lw;
+	int lh;
 	int device_index;
 	// Un-rotation that maps the panel-native scanout buffer back into this output's logical
-	// orientation (from the wl_output transform); width/height above stay logical.
+	// orientation (from the wl_output transform); width/height above are in that orientation.
 	kvm_drm_rotation rotation;
 } kvm_drm_output;
 
@@ -552,6 +550,7 @@ typedef struct kvm_drm_frame_map
 } kvm_drm_frame_map;
 
 #define KVM_DRM_MAX_DEVICES 8
+#define KVM_DRM_MAX_POINTER_PLANES 64
 
 // One open GPU. A multi-GPU desktop spans several of these; every output carries the
 // device_index it belongs to. EGL and the CPU-readback map are per-device because a card's
@@ -562,6 +561,11 @@ typedef struct kvm_drm_device
 	char path[64];
 	kvm_drm_egl_context eglCtx;
 	kvm_drm_frame_map map;
+	// The planes that are not the primary one. A plane's type never changes, so they are read once
+	uint32_t pointerPlanes[KVM_DRM_MAX_POINTER_PLANES];
+	uint64_t pointerPlaneIsCursor;	// One bit per entry of pointerPlanes, set for a cursor-type plane
+	int pointerPlaneCount;
+	int pointerPlanesRead;
 } kvm_drm_device;
 
 typedef struct kvm_drm_scanout_frame
@@ -987,6 +991,8 @@ static bool kvm_drm_collect_active_outputs_on_fd(int fd, const char *path, kvm_d
 		candidate.y = crtc->y;
 		candidate.width = crtc->width;
 		candidate.height = crtc->height;
+		candidate.mode_width = crtc->width;
+		candidate.mode_height = crtc->height;
 		outputs[count++] = candidate;
 
 		drmModeFreeCrtc(crtc);
@@ -1720,6 +1726,63 @@ static uint32_t kvm_drm_find_plane_prop(int fd, uint32_t plane_id, const char *n
 	return prop_id;
 }
 
+#define KVM_DRM_POINTER_PLANE_MAX 256	// The largest plane that counts as the pointer
+
+// Fills the device's list of planes that are not the primary one. Not marked as read when it fails, so the next check tries again
+static void kvm_drm_read_pointer_planes(kvm_drm_device *dev)
+{
+	drmModePlaneRes *pres = drmModeGetPlaneResources(dev->fd);
+	uint32_t i;
+	if (pres == NULL) { return; }
+	dev->pointerPlaneCount = 0;
+	dev->pointerPlaneIsCursor = 0;
+	for (i = 0; i < pres->count_planes && dev->pointerPlaneCount < KVM_DRM_MAX_POINTER_PLANES; ++i)
+	{
+		uint64_t type = 0;
+		if (kvm_drm_find_plane_prop(dev->fd, pres->planes[i], "type", &type) != 0 && type != DRM_PLANE_TYPE_PRIMARY)
+		{
+			if (type == DRM_PLANE_TYPE_CURSOR) { dev->pointerPlaneIsCursor |= (1ULL << dev->pointerPlaneCount); }
+			dev->pointerPlanes[dev->pointerPlaneCount++] = pres->planes[i];
+		}
+	}
+	drmModeFreePlaneResources(pres);
+	dev->pointerPlanesRead = 1;
+}
+
+// 1 when the pointer is on a plane of its own on the CRTC of an output, so it is not in the captured frame.
+// That is a busy cursor-type plane, or another plane that shows something of cursor size, which KWin uses on hardware without one.
+static int kvm_drm_pointer_on_any_plane(kvm_drm_device *devices, int deviceCount, const kvm_drm_output *outputs, int outputCount)
+{
+	int di, i, k, found = 0;
+	for (di = 0; di < deviceCount && !found; ++di)
+	{
+		kvm_drm_device *dev = &devices[di];
+		if (dev->fd < 0) { continue; }
+		if (!dev->pointerPlanesRead) { kvm_drm_read_pointer_planes(dev); }
+		for (i = 0; i < dev->pointerPlaneCount && !found; ++i)
+		{
+			drmModePlane *plane = drmModeGetPlane(dev->fd, dev->pointerPlanes[i]);
+			int shown = 0;
+			if (plane == NULL) { continue; }
+			for (k = 0; k < outputCount && plane->fb_id != 0 && !shown; ++k) { shown = (outputs[k].device_index == di && outputs[k].crtc_id == plane->crtc_id); }
+			// Only a busy plane on the CRTC of an output that is not a cursor-type plane costs a GETFB
+			if (shown && (dev->pointerPlaneIsCursor & (1ULL << i)) != 0) { found = 1; }
+			else if (shown)
+			{
+				drmModeFB *fb = drmModeGetFB(dev->fd, plane->fb_id);
+				if (fb != NULL)
+				{
+					found = (fb->width > 0 && fb->height > 0 && fb->width <= KVM_DRM_POINTER_PLANE_MAX && fb->height <= KVM_DRM_POINTER_PLANE_MAX);
+					kvm_drm_close_gem_handle(dev->fd, fb->handle);
+					drmModeFreeFB(fb);
+				}
+			}
+			drmModeFreePlane(plane);
+		}
+	}
+	return found;
+}
+
 // Re-read the current value of a known property id on a plane.
 static int kvm_drm_read_plane_prop_value(int fd, uint32_t plane_id, uint32_t prop_id, uint64_t *out_value)
 {
@@ -1900,6 +1963,120 @@ static kvm_drm_rotation kvm_drm_effective_output_rotation(int fd, const kvm_drm_
 	return output->rotation;
 }
 
+// Fractional scales give logical sizes that are not whole, and KWin rounds the size down while the next output starts one pixel on.
+// So edges within one logical pixel count as shared.
+static int kvm_drm_near(int a, int b)
+{
+	return a - b <= 1 && b - a <= 1;
+}
+
+// The position along a shared edge of two outputs with different scales. An equal start or end in the logical layout stays equal.
+// Else the corner that lies on the other output's edge keeps its place there, in that output's pixels.
+static int kvm_drm_align(int la, int lsa, uint32_t sa, int lb, int lsb, int b, uint32_t sb)
+{
+	if (kvm_drm_near(la, lb)) { return b; }
+	if (kvm_drm_near(la + lsa, lb + lsb)) { return b + (int)sb - (int)sa; }
+	if (la < lb) { return b - (int)((long long)(lb - la) * (long long)sa / (long long)lsa); }
+	return b + (int)((long long)(la - lb) * (long long)sb / (long long)lsb);
+}
+
+// The scale two outputs share, or 0 when they have different scales. Logical sizes are whole numbers, so each of the four sizes
+// only gives a range for the scale. A whole percent that is alone in all four ranges is taken, else the middle of what they share.
+static double kvm_drm_shared_scale(const kvm_drm_output *a, const kvm_drm_output *b)
+{
+	const double pixels[4] = { (double)a->width, (double)a->height, (double)b->width, (double)b->height };
+	const double logical[4] = { (double)a->lw, (double)a->lh, (double)b->lw, (double)b->lh };
+	double lo = 0, hi = 0;
+	int i, first, last;
+
+	for (i = 0; i < 4; ++i)
+	{
+		// One logical unit of margin, which also covers a compositor that rounds its sizes down or up
+		double l = pixels[i] / (logical[i] + 1.0), h = (logical[i] > 1.0) ? pixels[i] / (logical[i] - 1.0) : pixels[i];
+		if (i == 0 || l > lo) { lo = l; }
+		if (i == 0 || h < hi) { hi = h; }
+	}
+	if (lo > hi) { return 0; }
+	first = (int)(lo * 100.0 + 1.0 - 1e-6);
+	last = (int)(hi * 100.0 + 1e-6);
+	return (first == last) ? (double)first / 100.0 : (lo + hi) / 2.0;
+}
+
+// A logical position in pixels at this scale, rounded to the nearest pixel
+static int kvm_drm_logical_to_pixels(int logical, double scale)
+{
+	double p = (double)logical * scale;
+	return (int)(p < 0 ? p - 0.5 : p + 0.5);
+}
+
+// Places a next to the placed output b when they share an edge in the logical layout, and returns 1 then.
+// The outputs go edge to edge, because a gap of a logical unit that the compositor leaves between them would show as a black line.
+static int kvm_drm_place_next_to(kvm_drm_output *a, const kvm_drm_output *b)
+{
+	int side, stack;
+	double scale;
+
+	if (a->lw <= 0 || a->lh <= 0 || b->lw <= 0 || b->lh <= 0) { return 0; }
+	side = kvm_drm_near(a->lx, b->lx + b->lw) ? 1 : (kvm_drm_near(b->lx, a->lx + a->lw) ? 2 : 0);
+	stack = kvm_drm_near(a->ly, b->ly + b->lh) ? 1 : (kvm_drm_near(b->ly, a->ly + a->lh) ? 2 : 0);
+	// With one scale, what crosses the seam stays level when each output keeps its logical position along the edge.
+	// Each position is rounded on its own, so a row of outputs does not add up the rounding.
+	scale = kvm_drm_shared_scale(a, b);
+	if (side != 0 && a->ly < b->ly + b->lh && b->ly < a->ly + a->lh)
+	{
+		a->x = (side == 1) ? b->x + (int)b->width : b->x - (int)a->width;
+		if (scale > 0) { a->y = b->y + kvm_drm_logical_to_pixels(a->ly, scale) - kvm_drm_logical_to_pixels(b->ly, scale); }
+		else { a->y = kvm_drm_align(a->ly, a->lh, a->height, b->ly, b->lh, b->y, b->height); }
+		return 1;
+	}
+	if (stack != 0 && a->lx < b->lx + b->lw && b->lx < a->lx + a->lw)
+	{
+		a->y = (stack == 1) ? b->y + (int)b->height : b->y - (int)a->height;
+		if (scale > 0) { a->x = b->x + kvm_drm_logical_to_pixels(a->lx, scale) - kvm_drm_logical_to_pixels(b->lx, scale); }
+		else { a->x = kvm_drm_align(a->lx, a->lw, a->width, b->lx, b->lw, b->x, b->width); }
+		return 1;
+	}
+	return 0;
+}
+
+// Gives each output its own pixel size in the picture, where the compositor layout is in logical units (fractional scaling).
+// The logical rectangle is kept for the pointer. Outputs that touch in the logical layout touch in the picture too,
+// others go to their logical position times their own scale.
+static void kvm_drm_layout_physical(kvm_drm_output *o, int n)
+{
+	int i, j, placed[KVM_DRM_MAX_OUTPUTS] = { 0 }, progress = 1;
+
+	for (i = 0; i < n; ++i)
+	{
+		uint32_t pw = o[i].mode_width, ph = o[i].mode_height;
+		// The mode is in panel orientation, the layout is not
+		if (o[i].rotation == KVM_DRM_ROTATION_90 || o[i].rotation == KVM_DRM_ROTATION_270) { uint32_t t = pw; pw = ph; ph = t; }
+		if (pw == 0 || ph == 0 || o[i].width == 0 || o[i].height == 0) { pw = o[i].width; ph = o[i].height; }
+		o[i].lx = o[i].x;
+		o[i].ly = o[i].y;
+		o[i].lw = (int)o[i].width;
+		o[i].lh = (int)o[i].height;
+		o[i].x = (o[i].lw != 0) ? (int)((long long)o[i].lx * pw / o[i].lw) : o[i].lx;
+		o[i].y = (o[i].lh != 0) ? (int)((long long)o[i].ly * ph / o[i].lh) : o[i].ly;
+		o[i].width = pw;
+		o[i].height = ph;
+	}
+	// Placed from the first output outwards. An output that shares no edge with a placed one keeps the position from above.
+	if (n > 0) { placed[0] = 1; }
+	while (progress)
+	{
+		progress = 0;
+		for (i = 0; i < n; ++i)
+		{
+			for (j = 0; j < n && !placed[i]; ++j)
+			{
+				if (placed[j] && kvm_drm_place_next_to(&o[i], &o[j])) { placed[i] = 1; progress = 1; }
+			}
+		}
+	}
+	qsort(o, (size_t)n, sizeof(kvm_drm_output), kvm_drm_compare_outputs);
+}
+
 static bool kvm_drm_compute_desktop_layout(const kvm_drm_output *outputs, int output_count, kvm_drm_desktop_layout *layout)
 {
 	int i;
@@ -1962,22 +2139,18 @@ static void kvm_drm_publish_monitor_layout(const kvm_drm_output *outputs, int ou
 		monitors[i].y = outputs[i].y - layout->min_y;
 		monitors[i].width = (int)outputs[i].width;
 		monitors[i].height = (int)outputs[i].height;
+		monitors[i].lx = outputs[i].lx;
+		monitors[i].ly = outputs[i].ly;
+		monitors[i].lw = outputs[i].lw;
+		monitors[i].lh = outputs[i].lh;
 	}
 	kvm_update_monitor_layout(monitors, monitorCount, (int)layout->width, (int)layout->height);
 }
 
 static void kvm_drm_update_tile_geometry()
 {
-	TILE_HEIGHT_COUNT = SCREEN_HEIGHT / TILE_HEIGHT;
-	TILE_WIDTH_COUNT = SCREEN_WIDTH / TILE_WIDTH;
-	if (SCREEN_WIDTH % TILE_WIDTH)
-	{
-		TILE_WIDTH_COUNT++;
-	}
-	if (SCREEN_HEIGHT % TILE_HEIGHT)
-	{
-		TILE_HEIGHT_COUNT++;
-	}
+	// The tiles lie on the size that is sent, which is the captured size times the viewer's scaling
+	kvm_update_scaled_size();
 }
 
 // mutter names an HDMI type-A connector "HDMI-<id>", but the kernel, libdrm, and our own
@@ -3041,7 +3214,6 @@ void *kvm_server_mainloop_drm(void *parm)
 {
 	int sessionUid = (int)(intptr_t)parm;
 	ssize_t cbBytesRead = 0;
-	int r = 0;
 	struct sigaction action;
 	int displayListSent = 0;
 	uint64_t lastFrameTimeMs = 0;
@@ -3096,7 +3268,6 @@ void *kvm_server_mainloop_drm(void *parm)
 	SCREEN_DEPTH = 24;
 	TILE_WIDTH = 32;
 	TILE_HEIGHT = 32;
-	COMPRESSION_RATIO = 50;
 	FRAME_RATE_TIMER = 33;
 	g_shutdown = 0;
 
@@ -3125,8 +3296,13 @@ void *kvm_server_mainloop_drm(void *parm)
 	size_t rgbRotatedBufferSize = 0;
 	unsigned char *desktopRgbBuffer = NULL;
 	size_t desktopRgbBufferSize = 0;
-	char *desktopBuffer = NULL;
-	long long desktopBufferSize = 0;
+	// The desktop as 4 bytes per pixel with the bottom row first, which the GPU outputs are read back into, and its changed tiles
+	unsigned char *desktopRgbaBuffer = NULL;
+	size_t desktopRgbaBufferSize = 0;
+	unsigned char *desktopChanged = NULL;
+	size_t desktopChangedSize = 0;
+	uint64_t gpuLayoutSig = 0;
+	int gpuDirectOff = 0;
 	uint32_t lastLoggedFbId = 0;
 	uint32_t lastLoggedWidth = 0;
 	uint32_t lastLoggedHeight = 0;
@@ -3205,6 +3381,7 @@ void *kvm_server_mainloop_drm(void *parm)
 	kvm_drm_prepare_session_environment(sessionUid);
 	if (kvm_drm_apply_xdg_output_layout(outputs, outputCount, true) || kvm_drm_apply_kwin_layout(outputs, outputCount, true))
 	{
+		kvm_drm_layout_physical(outputs, outputCount);
 		if (!kvm_drm_compute_desktop_layout(outputs, outputCount, &layout))
 		{
 			kvm_send_error("Unable to compute Wayland DRM desktop layout");
@@ -3217,6 +3394,8 @@ void *kvm_server_mainloop_drm(void *parm)
 	}
 	kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
 	kvm_drm_update_tile_geometry();
+	int pointerInFrame = 0;
+	uint64_t lastPointerCheckMs = 0;
 
 	while (!g_shutdown)
 	{
@@ -3225,12 +3404,19 @@ void *kvm_server_mainloop_drm(void *parm)
 		fd_set errorset;
 		fd_set writeset;
 		int selectResult = 0;
+		uint64_t waitNowMs = kvm_drm_now_ms();
+		uint64_t waitIntervalMs = FRAME_RATE_TIMER < 20 ? 20 : (uint64_t)FRAME_RATE_TIMER;
+		uint64_t waitMs = 0;
+
+		// Wait until the next frame is due, not a fixed 20 ms, because the fixed wait started a 33 ms frame up to 20 ms late
+		if (waitNowMs == 0) { waitMs = 20; }
+		else if (lastFrameTimeMs != 0 && waitNowMs - lastFrameTimeMs < waitIntervalMs) { waitMs = waitIntervalMs - (waitNowMs - lastFrameTimeMs); }
 
 		FD_ZERO(&readset);
 		FD_ZERO(&errorset);
 		FD_ZERO(&writeset);
-		tv.tv_sec = 0;
-		tv.tv_usec = 20000;
+		tv.tv_sec = (time_t)(waitMs / 1000);
+		tv.tv_usec = (suseconds_t)((waitMs % 1000) * 1000);
 		FD_SET(master2slave[0], &readset);
 
 		selectResult = select(master2slave[0] + 1, &readset, &writeset, &errorset, &tv);
@@ -3274,6 +3460,7 @@ void *kvm_server_mainloop_drm(void *parm)
 			continue;
 		}
 		lastFrameTimeMs = nowMs;
+		jpeg_frame_begin();
 
 		if (g_pause || g_remotepause)
 		{
@@ -3309,9 +3496,9 @@ void *kvm_server_mainloop_drm(void *parm)
 			memset(&refreshedLayout, 0, sizeof(refreshedLayout));
 			if (kvm_drm_refresh_all_devices(devices, deviceCount, refreshed, KVM_DRM_MAX_OUTPUTS, &refreshedCount, refreshErr, sizeof(refreshErr)))
 			{
-				if (!kvm_drm_apply_xdg_output_layout(refreshed, refreshedCount, false))
+				if (kvm_drm_apply_xdg_output_layout(refreshed, refreshedCount, false) || kvm_drm_apply_kwin_layout(refreshed, refreshedCount, false))
 				{
-					ignore_result(kvm_drm_apply_kwin_layout(refreshed, refreshedCount, false));
+					kvm_drm_layout_physical(refreshed, refreshedCount);
 				}
 				if (kvm_drm_compute_desktop_layout(refreshed, refreshedCount, &refreshedLayout))
 				{
@@ -3323,6 +3510,7 @@ void *kvm_server_mainloop_drm(void *parm)
 						outputCount = refreshedCount;
 						layout = refreshedLayout;
 						kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
+						lastPointerCheckMs = 0;
 						forceTileReset = 1;
 						displayListSent = 0;
 						// Keep each device's EGL context across a layout change (same GPU; the convert
@@ -3365,8 +3553,67 @@ void *kvm_server_mainloop_drm(void *parm)
 			desktopRgbBuffer = tmp;
 			desktopRgbBufferSize = desktopRgbSize;
 		}
-		memset(desktopRgbBuffer, 0, desktopRgbSize);
 
+		// The compositor moves the pointer between a plane and the frame, so this is looked at again every 250 ms.
+		// KWin draws it into the frame while it shows its screen edge glow, also on hardware with a cursor plane.
+		if (lastPointerCheckMs == 0 || nowMs - lastPointerCheckMs >= 250)
+		{
+			pointerInFrame = !kvm_drm_pointer_on_any_plane(devices, deviceCount, outputs, outputCount);
+			lastPointerCheckMs = nowMs;
+		}
+		// Only goes out when it differs from the last cursor type sent, which a joining viewer clears
+		kvm_send_pointer_in_frame(pointerInFrame);
+
+		// With one output that fills the captured screen, a 4 byte per pixel frame goes to the tile code as it is.
+		// Not while MESH_KVM_DRM_DUMP is set, because the dump reads the composed RGB24 desktop.
+		struct tileFrame_t directFrame;
+		int direct = 0;
+		static int dumpOn = -1;
+		if (dumpOn < 0) { dumpOn = (getenv("MESH_KVM_DRM_DUMP") != NULL && getenv("MESH_KVM_DRM_DUMP")[0] != 0); }
+		int directAllowed = (outputCount == 1 && !dumpOn);
+		int desktopCleared = 0;
+
+		// With several outputs, each one goes into one 4 byte per pixel desktop: a GPU output is read back there with its own previous frame on the GPU,
+		// a mapped one is copied there. So several monitors do not fall back to the RGB24 conversion. gpuDirectOff is set when an output cannot take part, until the layout changes.
+		int gpuTile = (TILE_WIDTH == TILE_HEIGHT && TILE_WIDTH > 0) ? TILE_WIDTH : 0;
+		int gpuTw = (gpuTile > 0) ? (SCREEN_WIDTH + gpuTile - 1) / gpuTile : 0;
+		int gpuTh = (gpuTile > 0) ? (SCREEN_HEIGHT + gpuTile - 1) / gpuTile : 0;
+		int gpuDirect = 0, gpuUsed = 0, legacyUsed = 0, gpuForceFull = 0, frameAborted = 0;
+		J_COLOR_SPACE deskFormat = JCS_RGB;	// The pixel format of the outputs already in the desktop, JCS_RGB while there are none
+		{
+			uint64_t sig = 1469598103934665603ULL;
+			int k;
+			#define KVM_DRM_SIG(v) sig = (sig ^ (uint64_t)(uint32_t)(v)) * 1099511628211ULL
+			KVM_DRM_SIG(SCREEN_WIDTH); KVM_DRM_SIG(SCREEN_HEIGHT); KVM_DRM_SIG(CAPTURE_X); KVM_DRM_SIG(CAPTURE_Y); KVM_DRM_SIG(layout.min_x); KVM_DRM_SIG(layout.min_y); KVM_DRM_SIG(outputCount);
+			for (k = 0; k < outputCount; k++) { KVM_DRM_SIG(outputs[k].x); KVM_DRM_SIG(outputs[k].y); KVM_DRM_SIG(outputs[k].width); KVM_DRM_SIG(outputs[k].height); KVM_DRM_SIG(outputs[k].device_index); }
+			#undef KVM_DRM_SIG
+			if (sig != gpuLayoutSig) { gpuLayoutSig = sig; gpuDirectOff = 0; gpuForceFull = 1; }
+		}
+		if (!dumpOn && !gpuDirectOff && gpuTile > 0 && gpuTw > 0 && gpuTh > 0 && outputCount <= KVM_DRM_EGL_TARGETS)
+		{
+			size_t need = (size_t)SCREEN_WIDTH * (size_t)SCREEN_HEIGHT * 4u;
+			size_t needTiles = (size_t)gpuTw * (size_t)gpuTh;
+			if (desktopRgbaBufferSize != need)
+			{
+				free(desktopRgbaBuffer);
+				desktopRgbaBuffer = (unsigned char *)calloc(1, need);
+				desktopRgbaBufferSize = (desktopRgbaBuffer != NULL) ? need : 0;
+				gpuForceFull = 1;
+			}
+			if (desktopChangedSize != needTiles)
+			{
+				free(desktopChanged);
+				desktopChanged = (unsigned char *)malloc(needTiles);
+				desktopChangedSize = (desktopChanged != NULL) ? needTiles : 0;
+			}
+			if (desktopRgbaBuffer != NULL && desktopChanged != NULL)
+			{
+				gpuDirect = 1;
+				// A new layout leaves pixels of the old one between the outputs
+				if (gpuForceFull) { memset(desktopRgbaBuffer, 0, need); }
+				memset(desktopChanged, gpuForceFull ? 1 : 0, needTiles);
+			}
+		}
 		int capturedOutputs = 0;
 		int outputIndex = 0;
 		for (outputIndex = 0; outputIndex < outputCount; ++outputIndex)
@@ -3436,6 +3683,12 @@ void *kvm_server_mainloop_drm(void *parm)
 				lastLoggedRotation = (int)frame.rotation;
 			}
 
+			J_COLOR_SPACE directFormat = JCS_RGB;
+			int outputDirect = (directAllowed && frame.rotation == KVM_DRM_ROTATION_0 &&
+				(int)frame.width == SCREEN_WIDTH && (int)frame.height == SCREEN_HEIGHT &&
+				outputs[outputIndex].width == frame.width && outputs[outputIndex].height == frame.height &&
+				outputs[outputIndex].x - layout.min_x - CAPTURE_X == 0 && outputs[outputIndex].y - layout.min_y - CAPTURE_Y == 0);
+
 			rgbSize = (size_t)frame.width * (size_t)frame.height * 3u;
 			if (rgbBufferSize < rgbSize)
 			{
@@ -3455,11 +3708,102 @@ void *kvm_server_mainloop_drm(void *parm)
 					lastLoggedPath = 1;
 				}
 
+				// Where this output lies in the captured screen
+				int dx = outputs[outputIndex].x - layout.min_x - CAPTURE_X;
+				int dy = outputs[outputIndex].y - layout.min_y - CAPTURE_Y;
+				int inside = (dx >= 0 && dy >= 0 && dx + (int)frame.width <= SCREEN_WIDTH && dy + (int)frame.height <= SCREEN_HEIGHT);
+				int outside = (dx >= SCREEN_WIDTH || dy >= SCREEN_HEIGHT || dx + (int)frame.width <= 0 || dy + (int)frame.height <= 0);
+				// Without ES 3 a readback cannot be placed inside a wider buffer, and before the first call the context's version is not known
+				int rowOk = ((dx == 0 && (int)frame.width == SCREEN_WIDTH) || (dev->eglCtx.initialized && dev->eglCtx.es3));
+				int gpuOk = (gpuDirect && inside && frame.rotation == KVM_DRM_ROTATION_0 &&
+					outputs[outputIndex].width == frame.width && outputs[outputIndex].height == frame.height &&
+					kvm_drm_direct_format(frame.format, 1, &directFormat) && (deskFormat == JCS_RGB || deskFormat == directFormat));
+
+				if (gpuDirect && outside)
+				{
+					// Another monitor is selected, so this output is not in the picture and needs no readback
+					kvm_drm_close_frame_handles(dev->fd, &frame);
+					continue;
+				}
+				if (gpuOk && !rowOk)
+				{
+					// Only for this frame when the context is new, for good when it is ES 2
+					if (dev->eglCtx.initialized) { gpuDirectOff = 1; }
+					gpuOk = 0;
+				}
+				else if (gpuDirect && !gpuOk)
+				{
+					gpuDirectOff = 1;
+				}
+				if (gpuOk && legacyUsed) { gpuOk = 0; }
+				if (!gpuOk && gpuUsed)
+				{
+					// One output is already in the 4 byte desktop and this one cannot follow, so this frame is dropped and the next one takes the RGB24 path
+					kvm_drm_close_frame_handles(dev->fd, &frame);
+					gpuDirectOff = 1;
+					frameAborted = 1;
+					break;
+				}
+
+				// On both paths, so every output has a render target of its own size
+				dev->eglCtx.direct_target = outputIndex;
+				if (gpuOk)
+				{
+					dev->eglCtx.direct_dest = desktopRgbaBuffer;
+					dev->eglCtx.direct_dest_row_length = SCREEN_WIDTH;
+					dev->eglCtx.direct_dest_x = dx;
+					dev->eglCtx.direct_dest_row0 = SCREEN_HEIGHT - dy - (int)frame.height;
+					dev->eglCtx.direct_tile_size = gpuTile;
+					dev->eglCtx.direct_force_full = gpuForceFull;
+				}
+				else
+				{
+					gpuDirect = 0;
+					legacyUsed = 1;
+				}
 				converted = kvm_drm_egl_convert_to_rgb24_gpu(&dev->eglCtx, dev->fd, frame.width, frame.height,
 															 frame.plane_count, frame.plane_handles, frame.plane_pitches, frame.plane_offsets,
 															 frame.format, frame.modifier,
-															 rgbBuffer, rgbBufferSize, &rgbSize, err, sizeof(err));
+															 gpuOk ? NULL : rgbBuffer, rgbBufferSize, &rgbSize, err, sizeof(err));
 				kvm_drm_close_frame_handles(dev->fd, &frame);
+				if (converted && gpuOk)
+				{
+					// The output's changed tiles as desktop tiles, or all of its tiles after a whole readback
+					if (dev->eglCtx.changed_valid)
+					{
+						int otw = ((int)frame.width + gpuTile - 1) / gpuTile, oth = ((int)frame.height + gpuTile - 1) / gpuTile, tr, tc;
+						for (tr = 0; tr < oth; tr++)
+						{
+							for (tc = 0; tc < otw; tc++)
+							{
+								if (dev->eglCtx.changed_tiles[(size_t)tr * (size_t)otw + (size_t)tc])
+								{
+									int pw = ((tc + 1) * gpuTile > (int)frame.width) ? (int)frame.width - tc * gpuTile : gpuTile;
+									int ph = ((tr + 1) * gpuTile > (int)frame.height) ? (int)frame.height - tr * gpuTile : gpuTile;
+									kvm_drm_mark_desktop_tiles(desktopChanged, gpuTw, gpuTh, gpuTile, dx + tc * gpuTile, dy + tr * gpuTile, pw, ph);
+								}
+							}
+						}
+					}
+					else
+					{
+						kvm_drm_mark_desktop_tiles(desktopChanged, gpuTw, gpuTh, gpuTile, dx, dy, (int)frame.width, (int)frame.height);
+					}
+					directFormat = JCS_RGB;
+					(void)kvm_drm_direct_format(frame.format, 1, &directFormat);
+					directFrame.format = directFormat;
+					deskFormat = directFormat;
+					gpuUsed = 1;
+					capturedOutputs++;
+					continue;
+				}
+				if (gpuOk)
+				{
+					// The readback failed, so the desktop no longer holds this output's previous frame
+					gpuDirectOff = 1;
+					frameAborted = 1;
+					break;
+				}
 			}
 			else
 			{
@@ -3486,7 +3830,56 @@ void *kvm_server_mainloop_drm(void *parm)
 					}
 
 					const uint8_t *src = dev->map.addr + frame.offset;
-					converted = kvm_drm_convert_to_rgb24(&frame, src, rgbBuffer, rgbBufferSize, &rgbSize, err, sizeof(err));
+					if (gpuDirect && outputCount > 1)
+					{
+						int dx = outputs[outputIndex].x - layout.min_x - CAPTURE_X;
+						int dy = outputs[outputIndex].y - layout.min_y - CAPTURE_Y;
+						J_COLOR_SPACE mapFormat = JCS_RGB;
+
+						// Another monitor is selected, so this output is not in the picture
+						if (dx >= SCREEN_WIDTH || dy >= SCREEN_HEIGHT || dx + (int)frame.width <= 0 || dy + (int)frame.height <= 0) { continue; }
+						if (!legacyUsed && dx >= 0 && dy >= 0 && dx + (int)frame.width <= SCREEN_WIDTH && dy + (int)frame.height <= SCREEN_HEIGHT &&
+							frame.rotation == KVM_DRM_ROTATION_0 && outputs[outputIndex].width == frame.width && outputs[outputIndex].height == frame.height &&
+							frame.pitch >= frame.width * 4u && kvm_drm_direct_format(frame.format, 0, &mapFormat) && (deskFormat == JCS_RGB || deskFormat == mapFormat))
+						{
+							// Copied in as it is, rows turned over because the desktop has its bottom row first. Its tiles are compared by the tile code.
+							uint32_t row;
+							for (row = 0; row < frame.height; ++row)
+							{
+								memcpy(desktopRgbaBuffer + ((size_t)(SCREEN_HEIGHT - 1 - dy - (int)row) * (size_t)SCREEN_WIDTH + (size_t)dx) * 4u,
+									src + (size_t)row * frame.pitch, (size_t)frame.width * 4u);
+							}
+							kvm_drm_mark_desktop_tiles(desktopChanged, gpuTw, gpuTh, gpuTile, dx, dy, (int)frame.width, (int)frame.height);
+							deskFormat = mapFormat;
+							directFrame.format = mapFormat;
+							gpuUsed = 1;
+							capturedOutputs++;
+							continue;
+						}
+						gpuDirectOff = 1;
+					}
+					if (gpuUsed)
+					{
+						// This output cannot join the outputs that are already in the 4 byte desktop
+						gpuDirectOff = 1;
+						frameAborted = 1;
+						break;
+					}
+					gpuDirect = 0;
+					legacyUsed = 1;
+					if (outputDirect && frame.pitch >= frame.width * 4u && kvm_drm_direct_format(frame.format, 0, &directFormat))
+					{
+						// The mapped scanout buffer itself. The tile code reads it once in its compare and encodes from its own reference frame.
+						directFrame.pixels = src;
+						directFrame.stride = (ptrdiff_t)frame.pitch;
+						directFrame.changed = NULL;
+						direct = 1;
+						converted = true;
+					}
+					else
+					{
+						converted = kvm_drm_convert_to_rgb24(&frame, src, rgbBuffer, rgbBufferSize, &rgbSize, err, sizeof(err));
+					}
 				}
 			}
 
@@ -3497,6 +3890,16 @@ void *kvm_server_mainloop_drm(void *parm)
 					kvm_send_error(err);
 					lastCaptureError = 1;
 				}
+				continue;
+			}
+
+			if (direct)
+			{
+				directFrame.bytesPerPixel = 4;
+				directFrame.width = (int)frame.width;
+				directFrame.height = (int)frame.height;
+				directFrame.format = directFormat;
+				capturedOutputs++;
 				continue;
 			}
 
@@ -3515,12 +3918,28 @@ void *kvm_server_mainloop_drm(void *parm)
 				rgbFrame = rgbRotatedBuffer;
 			}
 
+			if (!desktopCleared) { memset(desktopRgbBuffer, 0, desktopRgbSize); desktopCleared = 1; }
 			kvm_drm_copy_frame_to_desktop(rgbFrame, effectiveWidth, effectiveHeight, desktopRgbBuffer, (uint32_t)SCREEN_WIDTH, (uint32_t)SCREEN_HEIGHT,
 				outputs[outputIndex].x - layout.min_x - CAPTURE_X, outputs[outputIndex].y - layout.min_y - CAPTURE_Y,
 				outputs[outputIndex].width, outputs[outputIndex].height);
 			capturedOutputs++;
 		}
 
+		if (frameAborted)
+		{
+			forceTileReset = 1;
+			continue;
+		}
+		if (gpuUsed)
+		{
+			directFrame.pixels = desktopRgbaBuffer + (size_t)(SCREEN_HEIGHT - 1) * (size_t)SCREEN_WIDTH * 4u;
+			directFrame.stride = -(ptrdiff_t)((size_t)SCREEN_WIDTH * 4u);
+			directFrame.bytesPerPixel = 4;
+			directFrame.width = SCREEN_WIDTH;
+			directFrame.height = SCREEN_HEIGHT;
+			directFrame.changed = desktopChanged;
+			direct = 1;
+		}
 		if (capturedOutputs <= 0)
 		{
 			// Scanout has been unavailable on every output for longer than the grace period. If the
@@ -3547,15 +3966,19 @@ void *kvm_server_mainloop_drm(void *parm)
 		scanoutSuspended = 0;
 		lastCaptureError = 0;
 		captureLostSinceMs = 0;	// captured a frame again; clear the session-loss grace timer
-		kvm_drm_debug_dump_frame(desktopRgbBuffer, (uint32_t)SCREEN_WIDTH, (uint32_t)SCREEN_HEIGHT);
-
-		if (SCREEN_WIDTH != reportedScreenWidth || SCREEN_HEIGHT != reportedScreenHeight || SCREEN_SEL != reportedScreenSel)
+		if (!direct)
 		{
-			int oldTileHeightCount = TILE_HEIGHT_COUNT;
+			kvm_drm_debug_dump_frame(desktopRgbBuffer, (uint32_t)SCREEN_WIDTH, (uint32_t)SCREEN_HEIGHT);
+			tile_frame_from_rgb24(&directFrame, desktopRgbBuffer, (ptrdiff_t)SCREEN_WIDTH * 3, SCREEN_WIDTH, SCREEN_HEIGHT);
+		}
+
+		// A new scaling from the viewer changes the size that is sent, as a new screen size does
+		if (SCREEN_WIDTH != reportedScreenWidth || SCREEN_HEIGHT != reportedScreenHeight || SCREEN_SEL != reportedScreenSel || kvm_scaling_changed())
+		{
 			kvm_drm_update_tile_geometry();
 			kvm_send_resolution();
 			kvm_send_display();
-			reset_tile_info(oldTileHeightCount);
+			tile_info_alloc();
 			forceTileReset = 0;
 			reportedScreenWidth = SCREEN_WIDTH;
 			reportedScreenHeight = SCREEN_HEIGHT;
@@ -3568,35 +3991,25 @@ void *kvm_server_mainloop_drm(void *parm)
 			displayListSent = 1;
 		}
 
-		if (g_tileInfo == NULL)
+		if (g_tileInfo == NULL || forceTileReset)
 		{
-			reset_tile_info(0);
-			forceTileReset = 0;
-		}
-		else if (forceTileReset)
-		{
-			reset_tile_info(TILE_HEIGHT_COUNT);
+			tile_info_alloc();
 			forceTileReset = 0;
 		}
 
-		if (kvm_drm_send_dirty_tiles(desktopRgbBuffer, desktopRgbSize, &desktopBuffer, &desktopBufferSize) != 0)
+		// Below 100% the tile code gets the composed desktop in the size that is sent, and a frame that could not be scaled is not sent
+		if (tile_scale_frame(&directFrame) != 0)
+		{
+			kvm_scaling_fallback();
+		}
+		else if (kvm_drm_send_dirty_tiles(&directFrame) != 0)
 		{
 			g_shutdown = 1;
 		}
+		jpeg_frame_end(FRAME_RATE_TIMER < 20 ? 20 : FRAME_RATE_TIMER);
 	}
 
-	if (desktopBuffer != NULL)
-	{
-		free(desktopBuffer);
-		desktopBuffer = NULL;
-		desktopBufferSize = 0;
-	}
-	if (jpeg_buffer != NULL)
-	{
-		free(jpeg_buffer);
-		jpeg_buffer = NULL;
-		jpeg_buffer_length = 0;
-	}
+	jpeg_output_free();
 
 	if (rgbBuffer != NULL)
 	{
@@ -3613,6 +4026,8 @@ void *kvm_server_mainloop_drm(void *parm)
 		free(desktopRgbBuffer);
 		desktopRgbBuffer = NULL;
 	}
+	free(desktopRgbaBuffer);
+	free(desktopChanged);
 	kvm_drm_close_all_devices(devices, deviceCount);
 
 	close(slave2master[1]);
@@ -3620,20 +4035,7 @@ void *kvm_server_mainloop_drm(void *parm)
 	slave2master[1] = 0;
 	master2slave[0] = 0;
 
-	if (g_tileInfo != NULL)
-	{
-		for (r = 0; r < TILE_HEIGHT_COUNT; r++)
-		{
-			free(g_tileInfo[r]);
-		}
-		free(g_tileInfo);
-		g_tileInfo = NULL;
-	}
-	if (tilebuffer != NULL)
-	{
-		free(tilebuffer);
-		tilebuffer = NULL;
-	}
+	tile_info_free();
 	kvm_events_evdev_shutdown();
 	g_enableEvents = 0;
 	g_kvmBackendDRM = 0;
