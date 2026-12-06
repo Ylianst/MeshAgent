@@ -544,22 +544,6 @@ static int kvm_sent_size(int pixels)
 	return(sent > pixels ? pixels : (sent < 1 ? 1 : sent));
 }
 
-// Takes the display's size in pixels, then sets the size that is sent, the tiles and the viewer's resolution.
-// At a scaling of 100% a Retina display is sent at its point size, a quarter of the pixels to compare, encode and send.
-static int kvm_init_sent(void);
-static int kvm_init_size(int width, int height)
-{
-	CAPTURE_WIDTH = width;
-	CAPTURE_HEIGHT = height;
-	SCREEN_SCALE = kvm_display_scale(width);
-	SCREEN_SCALING = g_viewerScaling;
-	SCREEN_WIDTH = kvm_sent_size(width);
-	SCREEN_HEIGHT = kvm_sent_size(height);
-	g_capturePointsWide = CAPTURE_WIDTH / SCREEN_SCALE;
-	g_capturePointsHigh = CAPTURE_HEIGHT / SCREEN_SCALE;
-	return(kvm_init_sent());
-}
-
 // Sets the tiles for the size that is sent and tells the viewer the resolution
 static int kvm_init_sent(void)
 {
@@ -589,6 +573,21 @@ static int kvm_init_sent(void)
 	ILibQueue_EnQueue(g_messageQ, buffer);
 	ILibQueue_UnLock(g_messageQ);
 	return 0;
+}
+
+// Takes the display's size in pixels, then sets the size that is sent, the tiles and the viewer's resolution.
+// At a scaling of 100% a Retina display is sent at its point size, a quarter of the pixels to compare, encode and send.
+static int kvm_init_size(int width, int height)
+{
+	CAPTURE_WIDTH = width;
+	CAPTURE_HEIGHT = height;
+	SCREEN_SCALE = kvm_display_scale(width);
+	SCREEN_SCALING = g_viewerScaling;
+	SCREEN_WIDTH = kvm_sent_size(width);
+	SCREEN_HEIGHT = kvm_sent_size(height);
+	g_capturePointsWide = CAPTURE_WIDTH / SCREEN_SCALE;
+	g_capturePointsHigh = CAPTURE_HEIGHT / SCREEN_SCALE;
+	return(kvm_init_sent());
 }
 
 // The display mode's pixel size is a first guess, the main loop corrects it from the first captured image when they differ
@@ -889,7 +888,19 @@ void ExitSink(int s)
 	g_shutdown = 1;
 }
 
-static int kvm_session_on_console(void);
+// Returns 0 while another user's session is on the screen, and 1 without a window server session, as before
+static int kvm_session_on_console(void)
+{
+	CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+	CFTypeRef onConsole;
+	int ret = 1;
+
+	if (session == NULL) { return(1); }
+	onConsole = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
+	if (onConsole != NULL && CFGetTypeID(onConsole) == CFBooleanGetTypeID()) { ret = CFBooleanGetValue((CFBooleanRef)onConsole); }
+	CFRelease(session);
+	return(ret);
+}
 
 // 1 when this session is not on the screen, read at most once a second
 static int kvm_session_left_console(void)
@@ -2105,37 +2116,6 @@ static int kvm_window_wait(int kind, int bit, const CGWindowID *before, int befo
 	return((now = kvm_permissions_fresh()) >= 0 && (now & bit));
 }
 
-static int kvm_permission_wait(int bit, const char *name, const char *paneUrl, int admin);
-
-// One permission: macOS's own request first, then a window of the agent only when macOS showed none or it was closed without the grant.
-// After "Open System Settings" in macOS's request the agent's window would only repeat it, so it waits without a window while Settings is open.
-// The agent's window stays on top of every other window, which is why it closes by itself after 15 s, followed by 5 minutes of checks.
-// Returns 1 when granted, 0 after Skip or when the time is up.
-static int kvm_permission_step(int bit, const char *name, const char *paneUrl, int admin)
-{
-	const void *axKeys[] = { kAXTrustedCheckOptionPrompt };
-	const void *axValues[] = { kCFBooleanTrue };
-	CFDictionaryRef axOptions;
-	CGWindowID before[KVM_WINDOW_MAX];
-	int beforeCount = kvm_windows(KVM_WINDOW_REQUEST, before, KVM_WINDOW_MAX);
-	time_t started = time(NULL);
-
-	if (bit == KVM_PERM_SCREEN)
-	{
-		if (__builtin_available(macOS 10.15, *)) { CGRequestScreenCaptureAccess(); }
-	}
-	else if ((axOptions = CFDictionaryCreate(NULL, axKeys, axValues, 1, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) != NULL)
-	{
-		AXIsProcessTrustedWithOptions(axOptions);
-		CFRelease(axOptions);
-	}
-	// macOS needs a moment to show its request, and Settings a moment to open
-	if (kvm_window_wait(KVM_WINDOW_REQUEST, bit, before, beforeCount, 8)) { return(1); }
-	// Settings that the request just started gets 10 s instead of 3 s, because on a 2013 MacBook Air with macOS 15.8 its window was not there 4 s after the process started
-	if (kvm_window_wait(KVM_WINDOW_SETTINGS, bit, NULL, 0, kvm_settings_started(started) ? 40 : 12)) { return(1); }
-	return(kvm_permission_wait(bit, name, paneUrl, admin));
-}
-
 // The window of the agent for one permission, see kvm_permission_step()
 static int kvm_permission_wait(int bit, const char *name, const char *paneUrl, int admin)
 {
@@ -2170,6 +2150,35 @@ static int kvm_permission_wait(int bit, const char *name, const char *paneUrl, i
 	if (answered && !skipped) { kvm_open_pane(paneUrl); }
 	if (!granted && !skipped) { granted = kvm_permission_poll(bit, 60); }
 	return(granted);
+}
+
+// One permission: macOS's own request first, then a window of the agent only when macOS showed none or it was closed without the grant.
+// After "Open System Settings" in macOS's request the agent's window would only repeat it, so it waits without a window while Settings is open.
+// The agent's window stays on top of every other window, which is why it closes by itself after 15 s, followed by 5 minutes of checks.
+// Returns 1 when granted, 0 after Skip or when the time is up.
+static int kvm_permission_step(int bit, const char *name, const char *paneUrl, int admin)
+{
+	const void *axKeys[] = { kAXTrustedCheckOptionPrompt };
+	const void *axValues[] = { kCFBooleanTrue };
+	CFDictionaryRef axOptions;
+	CGWindowID before[KVM_WINDOW_MAX];
+	int beforeCount = kvm_windows(KVM_WINDOW_REQUEST, before, KVM_WINDOW_MAX);
+	time_t started = time(NULL);
+
+	if (bit == KVM_PERM_SCREEN)
+	{
+		if (__builtin_available(macOS 10.15, *)) { CGRequestScreenCaptureAccess(); }
+	}
+	else if ((axOptions = CFDictionaryCreate(NULL, axKeys, axValues, 1, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) != NULL)
+	{
+		AXIsProcessTrustedWithOptions(axOptions);
+		CFRelease(axOptions);
+	}
+	// macOS needs a moment to show its request, and Settings a moment to open
+	if (kvm_window_wait(KVM_WINDOW_REQUEST, bit, before, beforeCount, 8)) { return(1); }
+	// Settings that the request just started gets 10 s instead of 3 s, because on a 2013 MacBook Air with macOS 15.8 its window was not there 4 s after the process started
+	if (kvm_window_wait(KVM_WINDOW_SETTINGS, bit, NULL, 0, kvm_settings_started(started) ? 40 : 12)) { return(1); }
+	return(kvm_permission_wait(bit, name, paneUrl, admin));
 }
 
 // The grants are machine-wide, so a standard user can only turn the switches on with an administrator's name and password.
@@ -2234,20 +2243,6 @@ static int kvm_permission_intro(int admin)
 
 	if (response == kCFUserNotificationOtherResponse) { kvm_pref_flag("noPermissionPrompt", 1); }
 	return(response == kCFUserNotificationDefaultResponse);
-}
-
-// Returns 0 while another user's session is on the screen, and 1 without a window server session, as before
-static int kvm_session_on_console(void)
-{
-	CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-	CFTypeRef onConsole;
-	int ret = 1;
-
-	if (session == NULL) { return(1); }
-	onConsole = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
-	if (onConsole != NULL && CFGetTypeID(onConsole) == CFBooleanGetTypeID()) { ret = CFBooleanGetValue((CFBooleanRef)onConsole); }
-	CFRelease(session);
-	return(ret);
 }
 
 static void* kvm_permission_thread(void *arg)
