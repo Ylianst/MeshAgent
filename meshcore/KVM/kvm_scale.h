@@ -385,7 +385,7 @@ static inline void kvm_scale_eighth_row(const unsigned char *p, ptrdiff_t srcStr
 		for (c = 0; c < bpp; c++)
 		{
 			unsigned int s = 0;
-			for (j = 0; j < 8; j++) { for (i = 0; i < 8; i++) { s += p[(ptrdiff_t)j * srcStride + i * bpp + c]; } }
+			for (j = 0; j < 8; j++) { for (i = 0; i < 8; i++) { s += p[(ptrdiff_t)j * srcStride + (ptrdiff_t)i * bpp + c]; } }
 			out[c] = (unsigned char)(s >> 6);
 		}
 	}
