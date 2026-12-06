@@ -548,7 +548,8 @@ void kvm_send_resolution()
 void kvm_send_pointer_in_frame(int inFrame)
 {
 	char buffer[8];
-	int cursor = inFrame ? KVM_MouseCursor_NONE : KVM_MouseCursor_ARROW;
+	// remoteMouseRender (db or .msh) asks for the pointer in the picture, so the viewer's own stays hidden
+	int cursor = (inFrame || gRemoteMouseRenderDefault != 0) ? KVM_MouseCursor_NONE : KVM_MouseCursor_ARROW;
 	if (cursor == sentCursor) { return; }
 	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_MOUSE_CURSOR);	// Write the type
 	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)5);						// Write the size
