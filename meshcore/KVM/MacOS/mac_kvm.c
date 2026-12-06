@@ -51,6 +51,7 @@ limitations under the License.
 #include <sys/wait.h>
 #include <mach-o/dyld.h>
 #include <notify.h>
+#include <dlfcn.h>
 
 extern char **environ;
 
@@ -1814,13 +1815,58 @@ void kvm_cleanup()
 #define KVM_PERM_SCREEN 1
 #define KVM_PERM_INPUT 2
 
+// The SDK marks CGPreflightScreenCaptureAccess() and CGRequestScreenCaptureAccess() as macOS 10.15, but the CoreGraphics of 10.15.8 does not have them.
+// A direct call there ends the process at the first call (dyld "Symbol not found"), so they are looked up at run time, and a macOS without them gets the checks below.
+typedef bool (*kvm_cg_access_fn)(void);
+
+// Without Screen Recording, 10.15 hides the names of other processes' windows, so one visible name at the normal or Dock level means access
+static int kvm_screen_access_names(void)
+{
+	CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+	int normal = CGWindowLevelForKey(kCGNormalWindowLevelKey), dock = CGWindowLevelForKey(kCGDockWindowLevelKey);
+	int self = (int)getpid(), ret = 0;
+	CFIndex i;
+
+	if (list == NULL) { return(0); }
+	for (i = 0; i < CFArrayGetCount(list) && !ret; ++i)
+	{
+		CFDictionaryRef w = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+		CFNumberRef pid = (CFNumberRef)CFDictionaryGetValue(w, kCGWindowOwnerPID);
+		CFNumberRef layer = (CFNumberRef)CFDictionaryGetValue(w, kCGWindowLayer);
+		int p = 0, l = 0;
+
+		if (pid == NULL || !CFNumberGetValue(pid, kCFNumberIntType, &p) || p == self) { continue; }
+		if (CFDictionaryGetValue(w, kCGWindowName) == NULL) { continue; }
+		if (layer == NULL || !CFNumberGetValue(layer, kCFNumberIntType, &l)) { continue; }
+		ret = (l == normal || l == dock);
+	}
+	CFRelease(list);
+	return(ret);
+}
+
+static int kvm_screen_access(void)
+{
+	kvm_cg_access_fn preflight = (kvm_cg_access_fn)dlsym(RTLD_DEFAULT, "CGPreflightScreenCaptureAccess");
+	return(preflight != NULL ? preflight() : kvm_screen_access_names());
+}
+
+// Without CGRequestScreenCaptureAccess(), the first capture of the screen shows macOS's request
+static void kvm_screen_access_request(void)
+{
+	kvm_cg_access_fn request = (kvm_cg_access_fn)dlsym(RTLD_DEFAULT, "CGRequestScreenCaptureAccess");
+	CGImageRef image;
+
+	if (request != NULL) { request(); return; }
+	if ((image = CGDisplayCreateImageForRect(CGMainDisplayID(), CGRectMake(0, 0, 1, 1))) != NULL) { CGImageRelease(image); }
+}
+
 int kvm_permissions(void)
 {
 	int ret = AXIsProcessTrusted() ? KVM_PERM_INPUT : 0;
 	// Screen Recording permission exists from macOS 10.15, so an older macOS lets any process capture the screen
 	if (__builtin_available(macOS 10.15, *))
 	{
-		if (CGPreflightScreenCaptureAccess()) { ret |= KVM_PERM_SCREEN; }
+		if (kvm_screen_access()) { ret |= KVM_PERM_SCREEN; }
 	}
 	else
 	{
@@ -2025,9 +2071,11 @@ static int kvm_path_ends_with(const char *path, const char *tail)
 	return(len >= tailLen && strcmp(path + len - tailLen, tail) == 0);
 }
 
+// Before macOS 13 the app is System Preferences, from 13 on System Settings
 static int kvm_settings_path(const char *path)
 {
-	return(kvm_path_ends_with(path, "/System Settings.app/Contents/MacOS/System Settings"));
+	return(kvm_path_ends_with(path, "/System Settings.app/Contents/MacOS/System Settings") ||
+		kvm_path_ends_with(path, "/System Preferences.app/Contents/MacOS/System Preferences"));
 }
 
 // Returns 1 when System Settings of this user started at or after "since", which is how macOS's request opens it
@@ -2167,7 +2215,7 @@ static int kvm_permission_step(int bit, const char *name, const char *paneUrl, i
 
 	if (bit == KVM_PERM_SCREEN)
 	{
-		if (__builtin_available(macOS 10.15, *)) { CGRequestScreenCaptureAccess(); }
+		if (__builtin_available(macOS 10.15, *)) { kvm_screen_access_request(); }
 	}
 	else if ((axOptions = CFDictionaryCreate(NULL, axKeys, axValues, 1, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) != NULL)
 	{
