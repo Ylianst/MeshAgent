@@ -41,7 +41,8 @@ limitations under the License.
 typedef ILibTransport_DoneState(*ILibKVM_WriteHandler)(char *buffer, int bufferLen, void *reserved);
 
 #define KVM_MAX_MONITORS 16
-typedef struct kvm_monitor_info { int id, x, y, width, height; } kvm_monitor_info;
+// lx, ly, lw and lh are the compositor's logical rectangle, which the pointer device spans. X11 leaves them 0
+typedef struct kvm_monitor_info { int id, x, y, width, height, lx, ly, lw, lh; } kvm_monitor_info;
 
 extern kvm_monitor_info g_monitors[KVM_MAX_MONITORS];
 extern int g_monitor_count;
@@ -60,5 +61,6 @@ void kvm_relay_reset();
 void kvm_cleanup();
 void kvm_update_monitor_layout(kvm_monitor_info *monitors, int monitorCount, int virtualWidth, int virtualHeight);
 void kvm_apply_monitor_selection();
+int kvm_pointer_to_axis(int x, int y, int *axisX, int *axisY);
 
 #endif /* LINUX_KVM_H_ */

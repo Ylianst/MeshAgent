@@ -518,9 +518,15 @@ typedef struct kvm_drm_output
 	int y;
 	uint32_t width;
 	uint32_t height;
+	uint32_t mode_width;	// The CRTC mode, which is the size of the scanout buffer
+	uint32_t mode_height;
+	int lx;	// The compositor's logical rectangle, which differs from x, y, width and height with fractional scaling
+	int ly;
+	int lw;
+	int lh;
 	int device_index;
 	// Un-rotation that maps the panel-native scanout buffer back into this output's logical
-	// orientation (from the wl_output transform); width/height above stay logical.
+	// orientation (from the wl_output transform); width/height above are in that orientation.
 	kvm_drm_rotation rotation;
 } kvm_drm_output;
 
@@ -979,6 +985,8 @@ static bool kvm_drm_collect_active_outputs_on_fd(int fd, const char *path, kvm_d
 		candidate.y = crtc->y;
 		candidate.width = crtc->width;
 		candidate.height = crtc->height;
+		candidate.mode_width = crtc->width;
+		candidate.mode_height = crtc->height;
 		outputs[count++] = candidate;
 
 		drmModeFreeCrtc(crtc);
@@ -1925,6 +1933,84 @@ static kvm_drm_rotation kvm_drm_effective_output_rotation(int fd, const kvm_drm_
 	return output->rotation;
 }
 
+// Fractional scales give logical sizes that are not whole, and KWin rounds the size down while the next output starts one pixel on.
+// So edges within one logical pixel count as shared.
+static int kvm_drm_near(int a, int b)
+{
+	return a - b <= 1 && b - a <= 1;
+}
+
+// The position along a shared edge. An equal start or end in the logical layout stays equal.
+// Else the corner that lies on the other output's edge keeps its place there, in that output's pixels.
+static int kvm_drm_align(int la, int lsa, uint32_t sa, int lb, int lsb, int b, uint32_t sb)
+{
+	if (kvm_drm_near(la, lb)) { return b; }
+	if (kvm_drm_near(la + lsa, lb + lsb)) { return b + (int)sb - (int)sa; }
+	if (la < lb) { return b - (int)((long long)(lb - la) * (long long)sa / (long long)lsa); }
+	return b + (int)((long long)(la - lb) * (long long)sb / (long long)lsb);
+}
+
+// Places a next to the placed output b when they share an edge in the logical layout, and returns 1 then
+static int kvm_drm_place_next_to(kvm_drm_output *a, const kvm_drm_output *b)
+{
+	int side, stack;
+
+	if (a->lw <= 0 || a->lh <= 0 || b->lw <= 0 || b->lh <= 0) { return 0; }
+	side = kvm_drm_near(a->lx, b->lx + b->lw) ? 1 : (kvm_drm_near(b->lx, a->lx + a->lw) ? 2 : 0);
+	stack = kvm_drm_near(a->ly, b->ly + b->lh) ? 1 : (kvm_drm_near(b->ly, a->ly + a->lh) ? 2 : 0);
+	if (side != 0 && a->ly < b->ly + b->lh && b->ly < a->ly + a->lh)
+	{
+		a->x = (side == 1) ? b->x + (int)b->width : b->x - (int)a->width;
+		a->y = kvm_drm_align(a->ly, a->lh, a->height, b->ly, b->lh, b->y, b->height);
+		return 1;
+	}
+	if (stack != 0 && a->lx < b->lx + b->lw && b->lx < a->lx + a->lw)
+	{
+		a->y = (stack == 1) ? b->y + (int)b->height : b->y - (int)a->height;
+		a->x = kvm_drm_align(a->lx, a->lw, a->width, b->lx, b->lw, b->x, b->width);
+		return 1;
+	}
+	return 0;
+}
+
+// Gives each output its own pixel size in the picture, where the compositor layout is in logical units (fractional scaling).
+// The logical rectangle is kept for the pointer. Outputs that touch in the logical layout touch in the picture too,
+// others go to their logical position times their own scale.
+static void kvm_drm_layout_physical(kvm_drm_output *o, int n)
+{
+	int i, j, placed[KVM_DRM_MAX_OUTPUTS] = { 0 }, progress = 1;
+
+	for (i = 0; i < n; ++i)
+	{
+		uint32_t pw = o[i].mode_width, ph = o[i].mode_height;
+		// The mode is in panel orientation, the layout is not
+		if (o[i].rotation == KVM_DRM_ROTATION_90 || o[i].rotation == KVM_DRM_ROTATION_270) { uint32_t t = pw; pw = ph; ph = t; }
+		if (pw == 0 || ph == 0 || o[i].width == 0 || o[i].height == 0) { pw = o[i].width; ph = o[i].height; }
+		o[i].lx = o[i].x;
+		o[i].ly = o[i].y;
+		o[i].lw = (int)o[i].width;
+		o[i].lh = (int)o[i].height;
+		o[i].x = (o[i].lw != 0) ? (int)((long long)o[i].lx * pw / o[i].lw) : o[i].lx;
+		o[i].y = (o[i].lh != 0) ? (int)((long long)o[i].ly * ph / o[i].lh) : o[i].ly;
+		o[i].width = pw;
+		o[i].height = ph;
+	}
+	// Placed from the first output outwards. An output that shares no edge with a placed one keeps the position from above.
+	if (n > 0) { placed[0] = 1; }
+	while (progress)
+	{
+		progress = 0;
+		for (i = 0; i < n; ++i)
+		{
+			for (j = 0; j < n && !placed[i]; ++j)
+			{
+				if (placed[j] && kvm_drm_place_next_to(&o[i], &o[j])) { placed[i] = 1; progress = 1; }
+			}
+		}
+	}
+	qsort(o, (size_t)n, sizeof(kvm_drm_output), kvm_drm_compare_outputs);
+}
+
 static bool kvm_drm_compute_desktop_layout(const kvm_drm_output *outputs, int output_count, kvm_drm_desktop_layout *layout)
 {
 	int i;
@@ -1987,6 +2073,10 @@ static void kvm_drm_publish_monitor_layout(const kvm_drm_output *outputs, int ou
 		monitors[i].y = outputs[i].y - layout->min_y;
 		monitors[i].width = (int)outputs[i].width;
 		monitors[i].height = (int)outputs[i].height;
+		monitors[i].lx = outputs[i].lx;
+		monitors[i].ly = outputs[i].ly;
+		monitors[i].lw = outputs[i].lw;
+		monitors[i].lh = outputs[i].lh;
 	}
 	kvm_update_monitor_layout(monitors, monitorCount, (int)layout->width, (int)layout->height);
 }
@@ -3225,6 +3315,7 @@ void *kvm_server_mainloop_drm(void *parm)
 	kvm_drm_prepare_session_environment(sessionUid);
 	if (kvm_drm_apply_xdg_output_layout(outputs, outputCount, true) || kvm_drm_apply_kwin_layout(outputs, outputCount, true))
 	{
+		kvm_drm_layout_physical(outputs, outputCount);
 		if (!kvm_drm_compute_desktop_layout(outputs, outputCount, &layout))
 		{
 			kvm_send_error("Unable to compute Wayland DRM desktop layout");
@@ -3338,9 +3429,9 @@ void *kvm_server_mainloop_drm(void *parm)
 			memset(&refreshedLayout, 0, sizeof(refreshedLayout));
 			if (kvm_drm_refresh_all_devices(devices, deviceCount, refreshed, KVM_DRM_MAX_OUTPUTS, &refreshedCount, refreshErr, sizeof(refreshErr)))
 			{
-				if (!kvm_drm_apply_xdg_output_layout(refreshed, refreshedCount, false))
+				if (kvm_drm_apply_xdg_output_layout(refreshed, refreshedCount, false) || kvm_drm_apply_kwin_layout(refreshed, refreshedCount, false))
 				{
-					ignore_result(kvm_drm_apply_kwin_layout(refreshed, refreshedCount, false));
+					kvm_drm_layout_physical(refreshed, refreshedCount);
 				}
 				if (kvm_drm_compute_desktop_layout(refreshed, refreshedCount, &refreshedLayout))
 				{

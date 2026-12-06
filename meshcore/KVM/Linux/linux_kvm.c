@@ -631,6 +631,40 @@ void kvm_update_monitor_layout(kvm_monitor_info *monitors, int monitorCount, int
 	kvm_apply_monitor_selection();
 }
 
+// Maps a point of the picture to the 0 to 65535 range of the absolute pointer device, which spans the compositor's logical layout.
+// The point goes through the output that holds it, or the nearest one for a point in a gap between outputs.
+// Returns 0 without logical rectangles, and the caller then scales by the picture size as before.
+int kvm_pointer_to_axis(int x, int y, int *axisX, int *axisY)
+{
+	int i, best = -1, lx0 = INT_MAX, ly0 = INT_MAX, lx1 = INT_MIN, ly1 = INT_MIN, px, py;
+	long long bestDist = LLONG_MAX;
+	const kvm_monitor_info *m;
+
+	for (i = 0; i < g_monitor_count; ++i)
+	{
+		long long dx, dy;
+		m = &g_monitors[i];
+		if (m->lw <= 0 || m->lh <= 0 || m->width <= 0 || m->height <= 0) { return 0; }
+		if (m->lx < lx0) { lx0 = m->lx; }
+		if (m->ly < ly0) { ly0 = m->ly; }
+		if (m->lx + m->lw > lx1) { lx1 = m->lx + m->lw; }
+		if (m->ly + m->lh > ly1) { ly1 = m->ly + m->lh; }
+		dx = (x < m->x) ? m->x - x : (x >= m->x + m->width ? x - (m->x + m->width - 1) : 0);
+		dy = (y < m->y) ? m->y - y : (y >= m->y + m->height ? y - (m->y + m->height - 1) : 0);
+		if (dx * dx + dy * dy < bestDist) { bestDist = dx * dx + dy * dy; best = i; }
+	}
+	if (best < 0) { return 0; }
+	m = &g_monitors[best];
+	px = x - m->x;
+	if (px < 0) { px = 0; } else if (px >= m->width) { px = m->width - 1; }
+	py = y - m->y;
+	if (py < 0) { py = 0; } else if (py >= m->height) { py = m->height - 1; }
+	// From the middle of the pixel, so a point lands in its own pixel after the compositor's rounding
+	*axisX = (int)((((long long)(m->lx - lx0) * m->width + (long long)px * m->lw + m->lw / 2) * 65535) / ((long long)m->width * (lx1 - lx0)));
+	*axisY = (int)((((long long)(m->ly - ly0) * m->height + (long long)py * m->lh + m->lh / 2) * 65535) / ((long long)m->height * (ly1 - ly0)));
+	return 1;
+}
+
 // Enumerate physical monitors via XRandR into g_monitors[] and update capture region.
 // Falls back gracefully if XRandR is unavailable.
 static void kvm_enumerate_monitors()
