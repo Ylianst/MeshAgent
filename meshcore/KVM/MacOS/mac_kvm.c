@@ -902,6 +902,23 @@ static int kvm_session_left_console(void)
 	return(!kvm_session_on_console());
 }
 
+// Sends the replies, display lists and cursor shapes that are queued
+static void kvm_send_queued(void)
+{
+	char *buf;
+
+	ILibQueue_Lock(g_messageQ);
+	while (ILibQueue_IsEmpty(g_messageQ) == 0)
+	{
+		if ((buf = (char*)ILibQueue_DeQueue(g_messageQ)) != NULL)
+		{
+			KVM_SEND(buf, (int)ILibMemory_Size(buf));
+			ILibMemory_Free(buf);
+		}
+	}
+	ILibQueue_UnLock(g_messageQ);
+}
+
 // Encodes and sends the tiles that changed in the frame, and returns how many changed
 static int kvm_send_tiles(const struct tileFrame_t *frame)
 {
@@ -911,6 +928,8 @@ static int kvm_send_tiles(const struct tileFrame_t *frame)
 
 	KvmDebugLog("...Enter for loop\n");
 	changed = tile_start_pass(frame);
+	// A refresh queues the screen size before it marks the tiles, so the queue goes first, as the viewer drops the pictures that arrive before a new size
+	kvm_send_queued();
 
 	for (y = 0; y < TILE_HEIGHT_COUNT; y++)
 	{
@@ -935,23 +954,6 @@ static int kvm_send_tiles(const struct tileFrame_t *frame)
 
 	KvmDebugLog("...exit for loop\n");
 	return(changed);
-}
-
-// Sends the replies, display lists and cursor shapes that are queued
-static void kvm_send_queued(void)
-{
-	char *buf;
-
-	ILibQueue_Lock(g_messageQ);
-	while (ILibQueue_IsEmpty(g_messageQ) == 0)
-	{
-		if ((buf = (char*)ILibQueue_DeQueue(g_messageQ)) != NULL)
-		{
-			KVM_SEND(buf, (int)ILibMemory_Size(buf));
-			ILibMemory_Free(buf);
-		}
-	}
-	ILibQueue_UnLock(g_messageQ);
 }
 
 #define KVM_STILL_RAMP 1000		// ms of still screen after which the frame period is KVM_STILL_PERIOD
