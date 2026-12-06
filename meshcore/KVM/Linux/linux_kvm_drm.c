@@ -563,6 +563,7 @@ typedef struct kvm_drm_device
 	kvm_drm_frame_map map;
 	// The planes that are not the primary one. A plane's type never changes, so they are read once
 	uint32_t pointerPlanes[KVM_DRM_MAX_POINTER_PLANES];
+	uint64_t pointerPlaneIsCursor;	// One bit per entry of pointerPlanes, set for a cursor-type plane
 	int pointerPlaneCount;
 	int pointerPlanesRead;
 } kvm_drm_device;
@@ -1725,40 +1726,6 @@ static uint32_t kvm_drm_find_plane_prop(int fd, uint32_t plane_id, const char *n
 	return prop_id;
 }
 
-// Without a cursor plane for this CRTC the compositor draws the pointer into the frame that is captured
-static int kvm_drm_has_cursor_plane(int fd, int crtc_index)
-{
-	drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
-	uint32_t i;
-	int found = 0;
-	if (pres == NULL) { return 1; } // Counts as a cursor plane, so the viewer keeps its own pointer
-	for (i = 0; i < pres->count_planes && !found; ++i)
-	{
-		drmModePlane *plane = drmModeGetPlane(fd, pres->planes[i]);
-		uint64_t type = 0;
-		if (plane == NULL) { continue; }
-		if ((plane->possible_crtcs & (1u << (uint32_t)crtc_index)) != 0 &&
-			kvm_drm_find_plane_prop(fd, plane->plane_id, "type", &type) != 0 && type == DRM_PLANE_TYPE_CURSOR) { found = 1; }
-		drmModeFreePlane(plane);
-	}
-	drmModeFreePlaneResources(pres);
-	return found;
-}
-
-// 1 when an output has no cursor-type plane. The compositor then draws the pointer into the frame,
-// or shows it on an overlay plane, which kvm_drm_pointer_on_any_plane() looks for.
-static int kvm_drm_cursor_plane_missing(const kvm_drm_device *devices, int deviceCount, const kvm_drm_output *outputs, int outputCount)
-{
-	int i;
-	for (i = 0; i < outputCount; ++i)
-	{
-		int di = outputs[i].device_index;
-		if (di < 0 || di >= deviceCount || devices[di].fd < 0 || outputs[i].crtc_index < 0) { continue; }
-		if (!kvm_drm_has_cursor_plane(devices[di].fd, outputs[i].crtc_index)) { return 1; }
-	}
-	return 0;
-}
-
 #define KVM_DRM_POINTER_PLANE_MAX 256	// The largest plane that counts as the pointer
 
 // Fills the device's list of planes that are not the primary one. Not marked as read when it fails, so the next check tries again
@@ -1768,11 +1735,13 @@ static void kvm_drm_read_pointer_planes(kvm_drm_device *dev)
 	uint32_t i;
 	if (pres == NULL) { return; }
 	dev->pointerPlaneCount = 0;
+	dev->pointerPlaneIsCursor = 0;
 	for (i = 0; i < pres->count_planes && dev->pointerPlaneCount < KVM_DRM_MAX_POINTER_PLANES; ++i)
 	{
 		uint64_t type = 0;
 		if (kvm_drm_find_plane_prop(dev->fd, pres->planes[i], "type", &type) != 0 && type != DRM_PLANE_TYPE_PRIMARY)
 		{
+			if (type == DRM_PLANE_TYPE_CURSOR) { dev->pointerPlaneIsCursor |= (1ULL << dev->pointerPlaneCount); }
 			dev->pointerPlanes[dev->pointerPlaneCount++] = pres->planes[i];
 		}
 	}
@@ -1780,8 +1749,8 @@ static void kvm_drm_read_pointer_planes(kvm_drm_device *dev)
 	dev->pointerPlanesRead = 1;
 }
 
-// 1 when a plane other than the primary one shows something of cursor size on the CRTC of an output.
-// KWin puts the pointer there when the hardware has no cursor-type plane, so it is not in the captured frame.
+// 1 when the pointer is on a plane of its own on the CRTC of an output, so it is not in the captured frame.
+// That is a busy cursor-type plane, or another plane that shows something of cursor size, which KWin uses on hardware without one.
 static int kvm_drm_pointer_on_any_plane(kvm_drm_device *devices, int deviceCount, const kvm_drm_output *outputs, int outputCount)
 {
 	int di, i, k, found = 0;
@@ -1795,9 +1764,10 @@ static int kvm_drm_pointer_on_any_plane(kvm_drm_device *devices, int deviceCount
 			drmModePlane *plane = drmModeGetPlane(dev->fd, dev->pointerPlanes[i]);
 			int shown = 0;
 			if (plane == NULL) { continue; }
-			// Only a busy plane on the CRTC of an output costs a GETFB
 			for (k = 0; k < outputCount && plane->fb_id != 0 && !shown; ++k) { shown = (outputs[k].device_index == di && outputs[k].crtc_id == plane->crtc_id); }
-			if (shown)
+			// Only a busy plane on the CRTC of an output that is not a cursor-type plane costs a GETFB
+			if (shown && (dev->pointerPlaneIsCursor & (1ULL << i)) != 0) { found = 1; }
+			else if (shown)
 			{
 				drmModeFB *fb = drmModeGetFB(dev->fd, plane->fb_id);
 				if (fb != NULL)
@@ -3388,7 +3358,6 @@ void *kvm_server_mainloop_drm(void *parm)
 	}
 	kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
 	kvm_drm_update_tile_geometry();
-	int noCursorPlane = kvm_drm_cursor_plane_missing(devices, deviceCount, outputs, outputCount);
 	int pointerInFrame = 0;
 	uint64_t lastPointerCheckMs = 0;
 
@@ -3505,7 +3474,6 @@ void *kvm_server_mainloop_drm(void *parm)
 						outputCount = refreshedCount;
 						layout = refreshedLayout;
 						kvm_drm_publish_monitor_layout(outputs, outputCount, &layout);
-						noCursorPlane = kvm_drm_cursor_plane_missing(devices, deviceCount, outputs, outputCount);
 						lastPointerCheckMs = 0;
 						forceTileReset = 1;
 						displayListSent = 0;
@@ -3550,10 +3518,9 @@ void *kvm_server_mainloop_drm(void *parm)
 			desktopRgbBufferSize = desktopRgbSize;
 		}
 
-		// With a cursor plane the pointer is never in the frame.
-		// Else KWin moves it between overlay planes and the frame, so this is looked at again every 250 ms.
-		if (!noCursorPlane) { pointerInFrame = 0; }
-		else if (lastPointerCheckMs == 0 || nowMs - lastPointerCheckMs >= 250)
+		// The compositor moves the pointer between a plane and the frame, so this is looked at again every 250 ms.
+		// KWin draws it into the frame while it shows its screen edge glow, also on hardware with a cursor plane.
+		if (lastPointerCheckMs == 0 || nowMs - lastPointerCheckMs >= 250)
 		{
 			pointerInFrame = !kvm_drm_pointer_on_any_plane(devices, deviceCount, outputs, outputCount);
 			lastPointerCheckMs = nowMs;
