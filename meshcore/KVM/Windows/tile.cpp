@@ -24,6 +24,7 @@ limitations under the License.
 #include "lib-jpeg-turbo/includes/jpeglib.h"
 #include "lib-jpeg-turbo/includes/jerror.h"
 #include "dxgi_capture.h"
+#include "../kvm_scale.h"
 using namespace Gdiplus;
 
 #if defined(WIN32) && !defined(_WIN32_WCE) && !defined(_MINCORE)
@@ -503,6 +504,26 @@ static RECT gdiSeen = { 0, 0, 0, 0 };			// Box of the tiles that changed since t
 static HCURSOR gdiCursorShape = NULL;			// The cursor drawn into the kept bitmap, NULL when none is
 static long gdiCursorX = 0, gdiCursorY = 0;
 
+// A scaled GDI frame is captured unscaled into this bitmap, read into gdiSourceBits and scaled from there by kvm_scale_rect()
+static HBITMAP gdiSourceBitmap = NULL;
+static unsigned char *gdiSourceBits = NULL;
+static int gdiSourceW = 0, gdiSourceH = 0;
+static kvm_scale_taps gdiTapsX, gdiTapsY;
+
+// Frees what a scaled GDI capture keeps
+static void gdi_source_free(void)
+{
+	// A failed capture can leave the bitmap selected, and Windows does not delete a selected bitmap
+	if (gdiSourceBitmap != NULL && hCaptureDC != NULL && GetCurrentObject(hCaptureDC, OBJ_BITMAP) == gdiSourceBitmap) { SelectObject(hCaptureDC, hCapturedBitmap); }
+	if (gdiSourceBitmap != NULL) { DeleteObject(gdiSourceBitmap); }
+	gdiSourceBitmap = NULL;
+	free(gdiSourceBits);
+	gdiSourceBits = NULL;
+	gdiSourceW = gdiSourceH = 0;
+	kvm_scale_taps_free(&gdiTapsX);
+	kvm_scale_taps_free(&gdiTapsY);
+}
+
 // The next GDI capture takes the whole screen
 static void gdi_capture_reset(void)
 {
@@ -887,6 +908,55 @@ static void dxgi_cursor_free(void)
 	cursorSaveW = cursorSaveH = 0;
 }
 
+// A scaled GDI frame: the span of the screen is captured unscaled and goes through the scaler of the DXGI path, so both
+// paths give the same picture. The cursor is drawn before the scaling, so it is scaled with the picture.
+static int gdi_capture_scaled(int w, int h, int spanW, int spanH, HCURSOR shape, int hotX, int hotY, long *mouseMove)
+{
+	long long size = (long long)w * h * 4;
+	BITMAPINFO bi;
+
+	// A bitmap in the screen's own format read with GetDIBits(), because a BitBlt() of a 16 bpp screen straight into a 32-bit DIB section is slower
+	if (gdiSourceBitmap == NULL || gdiSourceW != spanW || gdiSourceH != spanH)
+	{
+		// Safe to delete, because get_desktop_buffer() selected hCapturedBitmap into hCaptureDC before this call
+		if (gdiSourceBitmap != NULL) { DeleteObject(gdiSourceBitmap); gdiSourceBitmap = NULL; }
+		free(gdiSourceBits);
+		gdiSourceBits = NULL;
+		gdiSourceW = gdiSourceH = 0;
+		if ((gdiSourceBitmap = CreateCompatibleBitmap(hDesktopDC, spanW, spanH)) == NULL) { KVMDEBUG("CreateCompatibleBitmap() returned NULL", 0); return 1; }
+		if ((gdiSourceBits = (unsigned char *)malloc((size_t)spanW * spanH * 4)) == NULL) { KVMDEBUG("malloc() failed", 0); return 1; }
+		gdiSourceW = spanW;
+		gdiSourceH = spanH;
+	}
+	if (kvm_scale_taps_build_factor(&gdiTapsX, w, SCALING_FACTOR, spanW) != 0 || kvm_scale_taps_build_factor(&gdiTapsY, h, SCALING_FACTOR, spanH) != 0) { KVMDEBUG("kvm_scale_taps_build_factor() failed", 0); return 1; }
+	if (captureBufferSize != size)
+	{
+		free(captureBuffer);
+		if ((captureBuffer = malloc((size_t)size)) == NULL) { KVMDEBUG("malloc() failed", 0); captureBufferSize = 0; return 1; }
+		captureBufferSize = size;
+	}
+
+	if (SelectObject(hCaptureDC, gdiSourceBitmap) == NULL) { KVMDEBUG("SelectObject() failed", 0); return 1; }
+	if (BitBlt(hCaptureDC, 0, 0, spanW, spanH, hDesktopDC, SCREEN_X, SCREEN_Y, SRCCOPY) == FALSE) { KVMDEBUG("BitBlt() returned FALSE", 0); return 1; }
+	if (shape != NULL) { DrawIconEx(hCaptureDC, mouseMove[1] - hotX, mouseMove[2] - hotY, shape, 0, 0, 0, NULL, DI_NORMAL); }
+	// GetDIBits() wants the bitmap out of the DC
+	if (SelectObject(hCaptureDC, hCapturedBitmap) == NULL) { KVMDEBUG("SelectObject() failed", 0); return 1; }
+	ZeroMemory(&bi, sizeof(bi));
+	bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bi.bmiHeader.biWidth = spanW;
+	bi.bmiHeader.biHeight = -spanH; // Top-down, so row 0 is the top of the screen
+	bi.bmiHeader.biPlanes = 1;
+	bi.bmiHeader.biBitCount = 32;
+	bi.bmiHeader.biCompression = BI_RGB;
+	if (GetDIBits(hDesktopDC, gdiSourceBitmap, 0, spanH, gdiSourceBits, &bi, DIB_RGB_COLORS) == 0) { KVMDEBUG("GetDIBits() failed", 0); return 1; }
+
+	// The capture buffer is bottom-up like the GetDIBits() frames, so the scaler writes it from its last row with a negative stride
+	kvm_scale_rect(gdiSourceBits, (ptrdiff_t)spanW * 4, (unsigned char *)captureBuffer + (size_t)(h - 1) * w * 4, -(ptrdiff_t)w * 4, 4,
+		&gdiTapsX, &gdiTapsY, 0, 0, w, h);
+	PIXEL_SIZE = 4;
+	return 0;
+}
+
 // This function captures the entire desktop buffer to scan.
 int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 {
@@ -901,6 +971,9 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 
 	*buffer = NULL; // If anything fails, this will be the indication.
 	*bufferSize = 0;
+
+	// An unscaled frame has no use for what a scaled GDI capture keeps, which is about the size of two unscaled frames
+	if (SCALING_FACTOR == 1024 && gdiSourceBitmap != NULL) { gdi_source_free(); }
 
 	// DXGI frames carry no cursor, so dxgi_cursor_draw() adds it when it has to be drawn in
 	if (!dxgi_capture_unsupported())
@@ -921,8 +994,8 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 		// The restore puts back what was under the old cursor, so those tiles changed too
 		tile_check_rect(cursorSaveX, cursorSaveY, cursorSaveX + cursorSaveW, cursorSaveY + cursorSaveH);
 		dxgi_cursor_restore(w, h);
-		// The span is the source size of the StretchBlt() below, so a GDI frame and a DXGI frame show the same picture
-		if (dxgi_capture_frame(SCREEN_X, SCREEN_Y, SCREEN_WIDTH, SCREEN_HEIGHT, spanW, spanH, (unsigned char *)captureBuffer, w, h, captureHoldsDxgiFrame, &rects, &rectCount) == 0)
+		// The span is the source size of a scaled GDI capture too, so a GDI frame and a DXGI frame show the same picture
+		if (dxgi_capture_frame(SCREEN_X, SCREEN_Y, SCREEN_WIDTH, SCREEN_HEIGHT, spanW, spanH, SCALING_FACTOR, (unsigned char *)captureBuffer, w, h, captureHoldsDxgiFrame, &rects, &rectCount) == 0)
 		{
 			if (rectCount < 0) { tileCheckAll = 1; }
 			for (int i = 0; i < rectCount; i++) { tile_check_rect(rects[i].left, rects[i].top, rects[i].right, rects[i].bottom); }
@@ -1028,21 +1101,17 @@ int get_desktop_buffer(void **buffer, long long *bufferSize, long* mouseMove)
 	}
 	else
 	{
-		if (SetStretchBltMode(hCaptureDC, HALFTONE) == 0) { KVMDEBUG("SetStretchBltMode() failed", 0); return(1); }
-		if (StretchBlt(hCaptureDC, 0, 0, w, h, hDesktopDC, SCREEN_X, SCREEN_Y, spanW, spanH, SRCCOPY) == FALSE)
-		{
-			KVMDEBUG("StretchBlt() returned FALSE", 0);
-			return 1; // If the copy fails, error out.
-		}
+		// The kept bitmap does not hold this frame, so gdiSinceFull stays at GDI_FULL_EVERY and no partial capture follows
+		gdiCursorShape = NULL;
+		if (gdi_capture_scaled(w, h, spanW, spanH, shape, hotX, hotY, mouseMove) != 0) { return 1; }
+		gdiLastWasFull = 1;
+		*buffer = captureBuffer;
+		*bufferSize = captureBufferSize;
+		return 0;
 	}
 
-	if (shape != NULL)
-	{
-		// DrawIconEx() applies the cursor's masks and alpha to the captured pixels, as Windows does on the screen.
-		// A size of 0 is the cursor's own size, and a scaled picture gets the cursor scaled with it.
-		int scaledCursor = (SCALING_FACTOR != 1024);
-		DrawIconEx(hCaptureDC, cursor_scale(mouseMove[1] - hotX), cursor_scale(mouseMove[2] - hotY), shape, scaledCursor ? cursor_size(cw) : 0, scaledCursor ? cursor_size(ch) : 0, 0, NULL, DI_NORMAL);
-	}
+	// DrawIconEx() applies the cursor's masks and alpha to the captured pixels, as Windows does on the screen
+	if (shape != NULL) { DrawIconEx(hCaptureDC, mouseMove[1] - hotX, mouseMove[2] - hotY, shape, 0, 0, 0, NULL, DI_NORMAL); }
 
 	ZeroMemory(&bmpInfo, sizeof(BITMAPINFO));
 	bmpInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1151,9 +1220,11 @@ void teardown_gdiplus()
 	tile_jpeg_free();
 	GdiplusShutdown(gdiplusToken);
 	DeleteDC(hCaptureDC);
+	hCaptureDC = NULL;
 	DeleteObject(hCapturedBitmap);
 	hCapturedBitmap = NULL;
 	capturedWidth = capturedHeight = 0;
+	gdi_source_free();
 	if (hDesktopDC) ReleaseDC(NULL, hDesktopDC);
 	hDesktopDC = NULL;
 	dxgi_capture_release();

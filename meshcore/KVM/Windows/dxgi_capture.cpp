@@ -19,17 +19,7 @@ limitations under the License.
 #include <dxgi1_2.h>
 #include <string.h>
 #include "dxgi_capture.h"
-
-#if defined(_M_X64) || defined(__x86_64__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define DXGI_HALF_SSE2
-#elif defined(_M_ARM64)
-#include <arm64_neon.h>
-#define DXGI_HALF_NEON
-#elif defined(__aarch64__)
-#include <arm_neon.h>
-#define DXGI_HALF_NEON
-#endif
+#include "../kvm_scale.h"
 
 typedef HRESULT (WINAPI *CreateDXGIFactory1_t)(REFIID, void **);
 typedef HRESULT (WINAPI *D3D11CreateDevice_t)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
@@ -86,27 +76,11 @@ static DWORD failedAt = 0;
 static DWORD failedWait = 0;
 static int startNext = 0;
 
-// The scaling of the last frame: mapSrcW x mapSrcH screen pixels from the rectangle's corner fill mapDstW x mapDstH pixels of dest
-static int mapSrcW = 0;
-static int mapSrcH = 0;
-static int mapDstW = 0;
-static int mapDstH = 0;
 static int scaled = 0;
 
-// For every scaled column or row: the first screen pixel it shows, how many it shows, and the part of it each one fills.
-// The parts are weights that add up to DXGI_TAP_ONE, with max entries for every column or row.
-typedef struct dxgi_taps
-{
-	int *start;
-	int *count;
-	unsigned short *weight;
-	int max;
-	int src;						// The scaling the lists were made for
-	int dst;
-} dxgi_taps;
-static dxgi_taps tapsX;
-static dxgi_taps tapsY;
-#define DXGI_TAP_ONE 4096
+// For every scaled column or row: the first screen pixel it shows, how many it shows, and the part of it each one fills
+static kvm_scale_taps tapsX;
+static kvm_scale_taps tapsY;
 
 // The changed areas of the last frame, one output's part after the other. They are in the coordinates of the output's texture
 // until the copy into dest, which leaves them in the coordinates of dest.
@@ -123,14 +97,6 @@ static int changedCapacity = 0;
 // A display change ends the wait through dxgi_capture_release(), and the retry finds a change of colour depth alone.
 #define DXGI_RETRY_NO_OUTPUT_MS 30000
 #define DXGI_SAFE_RELEASE(p) do { if ((p) != NULL) { (p)->Release(); (p) = NULL; } } while (0)
-
-static void dxgi_taps_free(dxgi_taps *t)
-{
-	free(t->start);
-	free(t->count);
-	free(t->weight);
-	memset(t, 0, sizeof(*t));
-}
 
 static void dxgi_gdi_free(dxgi_out *o)
 {
@@ -165,8 +131,8 @@ static void dxgi_release_objects(void)
 	free(changed);
 	changed = NULL;
 	changedCount = changedCapacity = 0;
-	dxgi_taps_free(&tapsX);
-	dxgi_taps_free(&tapsY);
+	kvm_scale_taps_free(&tapsX);
+	kvm_scale_taps_free(&tapsY);
 }
 
 // Called on a display, resolution or desktop change and at the end of a session, so the next frame may try a start at once
@@ -458,43 +424,6 @@ static int dxgi_read_changes(const dxgi_out *o, const DXGI_OUTDUPL_FRAME_INFO *f
 	return 0;
 }
 
-// Fills t for src screen pixels shown by dst scaled pixels. Returns 1 when the lists could not be allocated.
-static int dxgi_taps_build(dxgi_taps *t, int src, int dst)
-{
-	int d, k;
-
-	if (t->start != NULL && t->src == src && t->dst == dst) { return 0; }
-	dxgi_taps_free(t);
-	t->max = (src + dst - 1) / dst + 1;
-	t->start = (int *)malloc(sizeof(int) * dst);
-	t->count = (int *)malloc(sizeof(int) * dst);
-	t->weight = (unsigned short *)malloc(sizeof(unsigned short) * dst * t->max);
-	if (t->start == NULL || t->count == NULL || t->weight == NULL) { dxgi_taps_free(t); return 1; }
-	for (d = 0; d < dst; d++)
-	{
-		// In units of 1 / dst of a screen pixel, scaled pixel d covers lo up to hi, and screen pixel j covers j * dst up to (j + 1) * dst
-		long long lo = (long long)d * src, hi = lo + src;
-		int first = (int)(lo / dst), last = (int)((hi - 1) / dst);
-		unsigned short *w = t->weight + (size_t)d * t->max;
-		int sum = 0, big = 0;
-		for (k = 0; k <= last - first; k++)
-		{
-			long long a = (long long)(first + k) * dst, b = a + dst;
-			long long part = (b < hi ? b : hi) - (a > lo ? a : lo);
-			w[k] = (unsigned short)(part * DXGI_TAP_ONE / src);
-			sum += w[k];
-			if (w[k] > w[big]) { big = k; }
-		}
-		// The rounding goes to the screen pixel that fills the most, so the weights add up to exactly DXGI_TAP_ONE
-		w[big] = (unsigned short)(w[big] + DXGI_TAP_ONE - sum);
-		t->start[d] = first;
-		t->count[d] = last - first + 1;
-	}
-	t->src = src;
-	t->dst = dst;
-	return 0;
-}
-
 // The pixel at (x, y) of the captured rectangle in the picture of the output that shows it, or NULL where no output is
 static const unsigned char *dxgi_pixel(int x, int y)
 {
@@ -535,111 +464,33 @@ static void dxgi_scale_edge(int dx, int dy, unsigned char *out)
 	out[3] = 0xFF;
 }
 
-// Writes n pixels, each the average of a 2x2 block from the rows p and q, rounded down as the weighted average does
-static void dxgi_half_row(const unsigned char *p, const unsigned char *q, unsigned char *out, int n)
-{
-	int k = 0;
-#if defined(DXGI_HALF_SSE2)
-	const __m128i zero = _mm_setzero_si128();
-	const __m128i alpha = _mm_set1_epi32((int)0xFF000000);
-	for (; k + 4 <= n; k += 4, p += 32, q += 32, out += 16)
-	{
-		__m128i a0 = _mm_loadu_si128((const __m128i *)p), a1 = _mm_loadu_si128((const __m128i *)(p + 16));
-		__m128i b0 = _mm_loadu_si128((const __m128i *)q), b1 = _mm_loadu_si128((const __m128i *)(q + 16));
-		// 16 bit sums of the two rows, two screen pixels in each register
-		__m128i v0 = _mm_add_epi16(_mm_unpacklo_epi8(a0, zero), _mm_unpacklo_epi8(b0, zero));
-		__m128i v1 = _mm_add_epi16(_mm_unpackhi_epi8(a0, zero), _mm_unpackhi_epi8(b0, zero));
-		__m128i v2 = _mm_add_epi16(_mm_unpacklo_epi8(a1, zero), _mm_unpacklo_epi8(b1, zero));
-		__m128i v3 = _mm_add_epi16(_mm_unpackhi_epi8(a1, zero), _mm_unpackhi_epi8(b1, zero));
-		// The second pixel of each register is added to the first, which gives one scaled pixel in the low half
-		v0 = _mm_add_epi16(v0, _mm_srli_si128(v0, 8));
-		v1 = _mm_add_epi16(v1, _mm_srli_si128(v1, 8));
-		v2 = _mm_add_epi16(v2, _mm_srli_si128(v2, 8));
-		v3 = _mm_add_epi16(v3, _mm_srli_si128(v3, 8));
-		v0 = _mm_srli_epi16(_mm_unpacklo_epi64(v0, v1), 2);
-		v2 = _mm_srli_epi16(_mm_unpacklo_epi64(v2, v3), 2);
-		_mm_storeu_si128((__m128i *)out, _mm_or_si128(_mm_packus_epi16(v0, v2), alpha));
-	}
-#elif defined(DXGI_HALF_NEON)
-	for (; k + 8 <= n; k += 8, p += 64, q += 64, out += 32)
-	{
-		// One register for each colour of 16 screen pixels, added in pairs and then with the row below
-		uint8x16x4_t a = vld4q_u8(p), b = vld4q_u8(q);
-		uint8x8x4_t o;
-		o.val[0] = vshrn_n_u16(vaddq_u16(vpaddlq_u8(a.val[0]), vpaddlq_u8(b.val[0])), 2);
-		o.val[1] = vshrn_n_u16(vaddq_u16(vpaddlq_u8(a.val[1]), vpaddlq_u8(b.val[1])), 2);
-		o.val[2] = vshrn_n_u16(vaddq_u16(vpaddlq_u8(a.val[2]), vpaddlq_u8(b.val[2])), 2);
-		o.val[3] = vdup_n_u8(0xFF);
-		vst4_u8(out, o);
-	}
-#endif
-	for (; k < n; k++, p += 8, q += 8, out += 4)
-	{
-		out[0] = (unsigned char)((p[0] + p[4] + q[0] + q[4]) >> 2);
-		out[1] = (unsigned char)((p[1] + p[5] + q[1] + q[5]) >> 2);
-		out[2] = (unsigned char)((p[2] + p[6] + q[2] + q[6]) >> 2);
-		out[3] = 0xFF;
-	}
-}
-
 // Writes the scaled rectangle s of dest. A scaled pixel is the average of the screen pixels it shows, each counted by the part of it inside.
 // The pixels whose screen pixels are all in the output o come straight from its picture, the others go through dxgi_scale_edge().
 static void dxgi_scale_rect(const dxgi_out *o, unsigned char *dest, int destWidth, int destHeight, const RECT *s)
 {
-	int half = (mapSrcW == 2 * mapDstW && mapSrcH == 2 * mapDstH);
 	int fl = s->left, fr = s->right, ft = s->top, fb = s->bottom;
-	int dx, dy, j, k;
+	// kvm_scale_rect() reads up to tapsX.max + 4 pixels past the last one it uses, which only stays in the picture at the end of the span
+	int margin = (o->ox + o->w < tapsX.src) ? tapsX.max + 4 : 0;
+	int dx, dy;
 
 	while (fl < fr && tapsX.start[fl] < o->ox) { fl++; }
-	while (fr > fl && tapsX.start[fr - 1] + tapsX.count[fr - 1] > o->ox + o->w) { fr--; }
+	while (fr > fl && tapsX.start[fr - 1] + tapsX.count[fr - 1] + margin > o->ox + o->w) { fr--; }
 	while (ft < fb && tapsY.start[ft] < o->oy) { ft++; }
 	while (fb > ft && tapsY.start[fb - 1] + tapsY.count[fb - 1] > o->oy + o->h) { fb--; }
+	if (fl < fr && ft < fb)
+	{
+		// The picture placed so that a pixel of the captured rectangle can be addressed, and dest is bottom-up
+		const unsigned char *src = o->src - (ptrdiff_t)o->oy * (ptrdiff_t)o->pitch - (ptrdiff_t)o->ox * 4;
+		kvm_scale_rect(src, (ptrdiff_t)o->pitch, dest + (size_t)(destHeight - 1) * destWidth * 4, -(ptrdiff_t)destWidth * 4, 4, &tapsX, &tapsY, fl, ft, fr, fb);
+	}
 	for (dy = s->top; dy < s->bottom; dy++)
 	{
-		unsigned char *out = dest + ((size_t)(destHeight - 1 - dy) * destWidth + s->left) * 4;
-		int from = (dy >= ft && dy < fb) ? fl : s->right;
-		int to = (dy >= ft && dy < fb) ? fr : s->right;
+		unsigned char *row = dest + (size_t)(destHeight - 1 - dy) * destWidth * 4;
+		int from = (dy >= ft && dy < fb && fl < fr) ? fl : s->right;
+		int to = (dy >= ft && dy < fb && fl < fr) ? fr : s->right;
 
-		for (dx = s->left; dx < from; dx++, out += 4) { dxgi_scale_edge(dx, dy, out); }
-		if (from < to)
-		{
-			// The first screen row of this scaled row, placed so that a column of the captured rectangle can be added to it
-			const unsigned char *rows = o->src + (ptrdiff_t)(tapsY.start[dy] - o->oy) * (ptrdiff_t)o->pitch - (ptrdiff_t)o->ox * 4;
-			const unsigned short *wy = tapsY.weight + (size_t)dy * tapsY.max;
-			int ny = tapsY.count[dy];
-
-			if (half)
-			{
-				// At exactly half size every weight is the same, which leaves a plain average of four pixels
-				dxgi_half_row(rows + (ptrdiff_t)tapsX.start[from] * 4, rows + (ptrdiff_t)tapsX.start[from] * 4 + o->pitch, out, to - from);
-				out += (size_t)(to - from) * 4;
-			}
-			else
-			{
-				for (dx = from; dx < to; dx++, out += 4)
-				{
-					const unsigned short *wx = tapsX.weight + (size_t)dx * tapsX.max;
-					const unsigned char *col = rows + (ptrdiff_t)tapsX.start[dx] * 4;
-					int nx = tapsX.count[dx];
-					unsigned int b = 0, g = 0, r = 0;
-					for (j = 0; j < ny; j++, col += o->pitch)
-					{
-						const unsigned char *p = col;
-						unsigned int rb = 0, rg = 0, rr = 0;
-						for (k = 0; k < nx; k++, p += 4) { rb += wx[k] * p[0]; rg += wx[k] * p[1]; rr += wx[k] * p[2]; }
-						b += wy[j] * rb;
-						g += wy[j] * rg;
-						r += wy[j] * rr;
-					}
-					// Both weights add up to DXGI_TAP_ONE, so the sums are the colour times its square and fit 32 bits
-					out[0] = (unsigned char)(b >> 24);
-					out[1] = (unsigned char)(g >> 24);
-					out[2] = (unsigned char)(r >> 24);
-					out[3] = 0xFF;
-				}
-			}
-		}
-		for (dx = to; dx < s->right; dx++, out += 4) { dxgi_scale_edge(dx, dy, out); }
+		for (dx = s->left; dx < from; dx++) { dxgi_scale_edge(dx, dy, row + (size_t)dx * 4); }
+		for (dx = to; dx < s->right; dx++) { dxgi_scale_edge(dx, dy, row + (size_t)dx * 4); }
 	}
 }
 
@@ -758,15 +609,12 @@ static void dxgi_output_copy(const dxgi_out *o, unsigned char *dest, int destWid
 			}
 			continue;
 		}
-		// Every scaled pixel that shows a part of the rectangle, also the ones it shares with the output next to it
-		RECT s;
-		s.left = (LONG)((long long)c->left * mapDstW / mapSrcW);
-		s.top = (LONG)((long long)c->top * mapDstH / mapSrcH);
-		s.right = (LONG)(((long long)c->right * mapDstW + mapSrcW - 1) / mapSrcW);
-		s.bottom = (LONG)(((long long)c->bottom * mapDstH + mapSrcH - 1) / mapSrcH);
-		// The span can end a part of a scaled pixel before the screen does, and dest ends with the span
-		if (s.right > mapDstW) { s.right = mapDstW; }
-		if (s.bottom > mapDstH) { s.bottom = mapDstH; }
+		// Every scaled pixel that shows a part of the rectangle, also the ones it shares with the output next to it.
+		// The lists' own ratio, because whole-group lists scale at exactly the factor and not at the rounded span.
+		int l, t, rt, b;
+		kvm_scale_range(&tapsX, (int)c->left, (int)c->right, &l, &rt);
+		kvm_scale_range(&tapsY, (int)c->top, (int)c->bottom, &t, &b);
+		RECT s = { l, t, rt, b };
 		*c = s;
 		if (s.right > s.left && s.bottom > s.top) { dxgi_scale_rect(o, dest, destWidth, destHeight, &s); }
 	}
@@ -784,7 +632,7 @@ static void dxgi_output_done(dxgi_out *o)
 	}
 }
 
-extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spanH, unsigned char *dest, int destWidth, int destHeight, int destCurrent, const RECT **rects, int *rectCount)
+extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spanH, int factor, unsigned char *dest, int destWidth, int destHeight, int destCurrent, const RECT **rects, int *rectCount)
 {
 	int result = 0;
 	int allFull = 1;
@@ -795,10 +643,6 @@ extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spa
 	wroteDest = 0;
 	// A span smaller than dest enlarges the picture with the same weights: a scaled pixel then lies in one or two screen pixels
 	if (unsupported || spanW < 1 || spanH < 1) { return 1; }
-	mapSrcW = spanW;
-	mapSrcH = spanH;
-	mapDstW = destWidth;
-	mapDstH = destHeight;
 	scaled = (spanW != destWidth || spanH != destHeight);
 	// Unscaled rows are copied as they are, so the rectangle has to fit. A scaled copy is limited to dest instead.
 	if (!scaled && (w > destWidth || h > destHeight)) { return 1; }
@@ -816,7 +660,7 @@ extern "C" int dxgi_capture_frame(int x, int y, int w, int h, int spanW, int spa
 		failed = 0;
 	}
 	// After the start, which releases the lists of an earlier scaling
-	if (scaled && (dxgi_taps_build(&tapsX, spanW, destWidth) != 0 || dxgi_taps_build(&tapsY, spanH, destHeight) != 0)) { return 1; }
+	if (scaled && (kvm_scale_taps_build_factor(&tapsX, destWidth, factor, spanW) != 0 || kvm_scale_taps_build_factor(&tapsY, destHeight, factor, spanH) != 0)) { return 1; }
 	// A mode change can make a BitBlt output duplicable again, so it tries every DXGI_RETRY_NO_OUTPUT_MS
 	for (i = 0; i < outCount; i++)
 	{
