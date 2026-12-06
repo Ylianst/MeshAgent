@@ -1970,7 +1970,7 @@ static int kvm_drm_near(int a, int b)
 	return a - b <= 1 && b - a <= 1;
 }
 
-// The position along a shared edge. An equal start or end in the logical layout stays equal.
+// The position along a shared edge of two outputs with different scales. An equal start or end in the logical layout stays equal.
 // Else the corner that lies on the other output's edge keeps its place there, in that output's pixels.
 static int kvm_drm_align(int la, int lsa, uint32_t sa, int lb, int lsb, int b, uint32_t sb)
 {
@@ -1980,24 +1980,60 @@ static int kvm_drm_align(int la, int lsa, uint32_t sa, int lb, int lsb, int b, u
 	return b + (int)((long long)(la - lb) * (long long)sb / (long long)lsb);
 }
 
-// Places a next to the placed output b when they share an edge in the logical layout, and returns 1 then
+// The scale two outputs share, or 0 when they have different scales. Logical sizes are whole numbers, so each of the four sizes
+// only gives a range for the scale. A whole percent that is alone in all four ranges is taken, else the middle of what they share.
+static double kvm_drm_shared_scale(const kvm_drm_output *a, const kvm_drm_output *b)
+{
+	const double pixels[4] = { (double)a->width, (double)a->height, (double)b->width, (double)b->height };
+	const double logical[4] = { (double)a->lw, (double)a->lh, (double)b->lw, (double)b->lh };
+	double lo = 0, hi = 0;
+	int i, first, last;
+
+	for (i = 0; i < 4; ++i)
+	{
+		// One logical unit of margin, which also covers a compositor that rounds its sizes down or up
+		double l = pixels[i] / (logical[i] + 1.0), h = (logical[i] > 1.0) ? pixels[i] / (logical[i] - 1.0) : pixels[i];
+		if (i == 0 || l > lo) { lo = l; }
+		if (i == 0 || h < hi) { hi = h; }
+	}
+	if (lo > hi) { return 0; }
+	first = (int)(lo * 100.0 + 1.0 - 1e-6);
+	last = (int)(hi * 100.0 + 1e-6);
+	return (first == last) ? (double)first / 100.0 : (lo + hi) / 2.0;
+}
+
+// A logical position in pixels at this scale, rounded to the nearest pixel
+static int kvm_drm_logical_to_pixels(int logical, double scale)
+{
+	double p = (double)logical * scale;
+	return (int)(p < 0 ? p - 0.5 : p + 0.5);
+}
+
+// Places a next to the placed output b when they share an edge in the logical layout, and returns 1 then.
+// The outputs go edge to edge, because a gap of a logical unit that the compositor leaves between them would show as a black line.
 static int kvm_drm_place_next_to(kvm_drm_output *a, const kvm_drm_output *b)
 {
 	int side, stack;
+	double scale;
 
 	if (a->lw <= 0 || a->lh <= 0 || b->lw <= 0 || b->lh <= 0) { return 0; }
 	side = kvm_drm_near(a->lx, b->lx + b->lw) ? 1 : (kvm_drm_near(b->lx, a->lx + a->lw) ? 2 : 0);
 	stack = kvm_drm_near(a->ly, b->ly + b->lh) ? 1 : (kvm_drm_near(b->ly, a->ly + a->lh) ? 2 : 0);
+	// With one scale, what crosses the seam stays level when each output keeps its logical position along the edge.
+	// Each position is rounded on its own, so a row of outputs does not add up the rounding.
+	scale = kvm_drm_shared_scale(a, b);
 	if (side != 0 && a->ly < b->ly + b->lh && b->ly < a->ly + a->lh)
 	{
 		a->x = (side == 1) ? b->x + (int)b->width : b->x - (int)a->width;
-		a->y = kvm_drm_align(a->ly, a->lh, a->height, b->ly, b->lh, b->y, b->height);
+		if (scale > 0) { a->y = b->y + kvm_drm_logical_to_pixels(a->ly, scale) - kvm_drm_logical_to_pixels(b->ly, scale); }
+		else { a->y = kvm_drm_align(a->ly, a->lh, a->height, b->ly, b->lh, b->y, b->height); }
 		return 1;
 	}
 	if (stack != 0 && a->lx < b->lx + b->lw && b->lx < a->lx + a->lw)
 	{
 		a->y = (stack == 1) ? b->y + (int)b->height : b->y - (int)a->height;
-		a->x = kvm_drm_align(a->lx, a->lw, a->width, b->lx, b->lw, b->x, b->width);
+		if (scale > 0) { a->x = b->x + kvm_drm_logical_to_pixels(a->lx, scale) - kvm_drm_logical_to_pixels(b->lx, scale); }
+		else { a->x = kvm_drm_align(a->lx, a->lw, a->width, b->lx, b->lw, b->x, b->width); }
 		return 1;
 	}
 	return 0;
