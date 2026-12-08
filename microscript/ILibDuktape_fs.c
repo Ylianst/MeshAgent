@@ -792,10 +792,15 @@ BOOL ILibDuktape_fs_read_WindowsSink(void *chain, HANDLE h, ILibWaitHandle_Error
 void ILibDuktape_fs_buffer_fd_read(duk_context *ctx, void ** args, int argsLen)
 {
 	duk_idx_t top = duk_get_top(ctx);
+	duk_size_t count;
 
 	duk_eval_string(ctx, "require('fs');");							// [fs]
 	duk_get_prop_string(ctx, -1, FS_BUFFER_DESCRIPTOR_PENDING);		// [fs][array]
-	while (duk_get_length(ctx, -1) > 0)
+
+	// Only run the reads that were pending when this fired. A read started from a callback has its own immediate, and
+	// running it here as well kept a read chain (zip, unzip) going without ever returning to the event loop.
+	count = duk_get_length(ctx, -1);
+	while (count-- > 0 && duk_get_length(ctx, -1) > 0)
 	{
 		duk_array_shift(ctx, -1);									// [fs][array][obj]
 
