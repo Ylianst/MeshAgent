@@ -1600,13 +1600,20 @@ int ILibDuktape_EventEmitter_AddOnEx(duk_context *ctx, duk_idx_t idx, char *even
 	return(retVal);
 }
 
+duk_ret_t ILibDuktape_EventEmitter_ForwardEx_source_finalizer(duk_context *ctx)
+{
+	duk_push_current_function(ctx);				// [func]
+	void **ptr = (void**)Duktape_GetBufferProperty(ctx, -1, "sourcePtr");
+	if (ptr != NULL) { ptr[0] = NULL; }
+	return(0);
+}
 duk_ret_t ILibDuktape_EventEmitter_ForwardEx_target_newListenerSink(duk_context *ctx)
 {
 	duk_push_current_function(ctx);				// [func]
 	char *eventName = Duktape_GetStringPropertyValue(ctx, -1, "eventName", NULL);
-	void **ptr = (void**)Duktape_GetPointerProperty(ctx, -1, "sourcePtr");
+	void **ptr = (void**)Duktape_GetBufferProperty(ctx, -1, "sourcePtr");
 	char *hookedEvent = (char*)duk_require_string(ctx, 0);
-	if (eventName == NULL || !ILibMemory_CanaryOK(ptr) || strcmp(eventName, hookedEvent) != 0) { return(0); }
+	if (eventName == NULL || ptr == NULL || ptr[0] == NULL || strcmp(eventName, hookedEvent) != 0) { return(0); }
 
 	duk_dup(ctx, 1);							// [func]
 	duk_prepare_method_call(ctx, -1, "bind");	// [func][bind][this]
@@ -1630,9 +1637,9 @@ duk_ret_t ILibDuktape_EventEmitter_ForwardEx_target_removeListenerSink(duk_conte
 {
 	duk_push_current_function(ctx);							// [func]
 	char *eventName = Duktape_GetStringPropertyValue(ctx, -1, "eventName", NULL);
-	void **ptr = (void**)Duktape_GetPointerProperty(ctx, -1, "sourcePtr");
+	void **ptr = (void**)Duktape_GetBufferProperty(ctx, -1, "sourcePtr");
 	char *hookedEvent = (char*)duk_require_string(ctx, 0);
-	if (eventName == NULL || !ILibMemory_CanaryOK(ptr) || strcmp(eventName, hookedEvent) != 0 || !duk_has_prop_string(ctx, 1, "proxyFunc")) { return(0); }
+	if (eventName == NULL || ptr == NULL || ptr[0] == NULL || strcmp(eventName, hookedEvent) != 0 || !duk_has_prop_string(ctx, 1, "proxyFunc")) { return(0); }
 
 	duk_push_heapptr(ctx, ptr[0]);							// [source]
 	duk_prepare_method_call(ctx, -1, "removeListener");		// [source][removeListener][this]
@@ -1648,18 +1655,30 @@ int ILibDuktape_EventEmitter_ForwardEventEx(duk_context *ctx, duk_idx_t sourceId
 	int X = duk_get_top(ctx);
 	void *source = duk_get_heapptr(ctx, sourceIdx);
 	void *target = duk_get_heapptr(ctx, targetIdx);
+	void *cell;
 	void **ptr;
 
 	duk_push_heapptr(ctx, source);												// [source]
 	if (!duk_has_prop_string(ctx, -1, "\xFF_ProxyEvent_WeakReference"))
 	{
 		ptr = (void**)Duktape_PushBuffer(ctx, sizeof(void*));					// [source][buffer]
+		cell = duk_get_heapptr(ctx, -1);
 		duk_put_prop_string(ctx, -2, "\xFF_ProxyEvent_WeakReference");			// [source]
 		ptr[0] = source;
+
+		// The target's hooks hold this buffer and can outlive the source, so it is cleared when the source is finalized
+		ILibDuktape_EventEmitter_SetupPrependOnce(ctx, source, "~");									// [source][prependOnce][this][~]
+		duk_push_c_function(ctx, ILibDuktape_EventEmitter_ForwardEx_source_finalizer, DUK_VARARGS);	// [source][prependOnce][this][~][func]
+		duk_push_heapptr(ctx, cell); duk_put_prop_string(ctx, -2, "sourcePtr");
+		if (duk_pcall_method(ctx, 2) != 0) { duk_set_top(ctx, X); return(1); }						// [source][ret]
+		duk_pop(ctx);																					// [source]
 	}
 	else
 	{
-		ptr = Duktape_GetPointerProperty(ctx, -1, "\xFF_ProxyEvent_WeakReference");
+		duk_get_prop_string(ctx, -1, "\xFF_ProxyEvent_WeakReference");			// [source][buffer]
+		ptr = (void**)Duktape_GetBuffer(ctx, -1, NULL);
+		cell = duk_get_heapptr(ctx, -1);
+		duk_pop(ctx);															// [source]
 	}
 	duk_pop(ctx);																// ...
 
@@ -1694,7 +1713,7 @@ int ILibDuktape_EventEmitter_ForwardEventEx(duk_context *ctx, duk_idx_t sourceId
 	duk_set_top(ctx, X);
 	duk_events_setup_on(ctx, targetIdx, "newListener", ILibDuktape_EventEmitter_ForwardEx_target_newListenerSink);			// [on][this][newListener][func]
 	duk_push_string(ctx, eventName); duk_put_prop_string(ctx, -2, "eventName");
-	duk_push_pointer(ctx, ptr); duk_put_prop_string(ctx, -2, "sourcePtr");
+	duk_push_heapptr(ctx, cell); duk_put_prop_string(ctx, -2, "sourcePtr");
 	duk_push_true(ctx); duk_put_prop_string(ctx, -2, ILibDuktape_EventEmitter_InfrastructureEvent);
 	ret = duk_pcall_method(ctx, 2) == 0 ? 0 : 1;
 	duk_set_top(ctx, X);
@@ -1704,7 +1723,7 @@ int ILibDuktape_EventEmitter_ForwardEventEx(duk_context *ctx, duk_idx_t sourceId
 		// Hookup a 'removeListener' hook, to remove subscribers
 		duk_events_setup_on(ctx, targetIdx, "removeListener", ILibDuktape_EventEmitter_ForwardEx_target_removeListenerSink);	// [on][this][removeListener][func]
 		duk_push_string(ctx, eventName); duk_put_prop_string(ctx, -2, "eventName");
-		duk_push_pointer(ctx, ptr); duk_put_prop_string(ctx, -2, "sourcePtr");
+		duk_push_heapptr(ctx, cell); duk_put_prop_string(ctx, -2, "sourcePtr");
 		duk_push_true(ctx); duk_put_prop_string(ctx, -2, ILibDuktape_EventEmitter_InfrastructureEvent);
 		ret = duk_pcall_method(ctx, 2) == 0 ? 0 : 1;
 		duk_set_top(ctx, X);
