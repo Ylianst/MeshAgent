@@ -351,6 +351,11 @@ function zippedObject(table)
 function read(path)
 {
     var ret = new promise(function (res, rej) { this._res = res; this._rej = rej; });
+    ret._fail = function _fail(msg)
+    {
+        if (typeof (this._fd) == 'number') { require('fs').closeSync(this._fd); }
+        this._rej(msg);
+    };
     if (typeof (path) == 'string')
     {
         if (!require('fs').existsSync(path))
@@ -359,8 +364,18 @@ function read(path)
             return (ret);
         }
 
-        ret._len = require('fs').statSync(path).size;
-        ret._fd = require('fs').openSync(path, require('fs').constants.O_RDONLY);
+        try
+        {
+            ret._len = require('fs').statSync(path).size;
+            ret._fd = require('fs').openSync(path, require('fs').constants.O_RDONLY);
+        }
+        catch (e)
+        {
+            ret._rej(e.toString());
+            return (ret);
+        }
+        // openSync() returns -1 on Linux instead of throwing
+        if (ret._fd < 0) { ret._rej('Unable to open file'); return (ret); }
     }
     else
     {
@@ -372,7 +387,7 @@ function read(path)
         var table = {};
         while (buffer.length > 0)
         {
-            if (buffer.readUInt32LE() != CDR) { _cdr.self._rej('Parse Error'); return; }
+            if (buffer.readUInt32LE() != CDR) { _cdr.self._fail('Parse Error'); return; }
             var nameLength = buffer.readUInt16LE(28);
             var efLength = buffer.readUInt16LE(30);
             var comLength = buffer.readUInt16LE(32);
@@ -418,11 +433,15 @@ function read(path)
         var record;
         var i;
 
-        for (i = 20; i < buffer.length; ++i)
+        if (err) { _eocdr.self._fail('Read Error'); return; }
+
+        // The end record is 22 bytes plus a comment of up to 64KB, so search back from the end for its signature
+        for (i = bytesRead - 22; i >= 0; --i)
         {
-            if ((record = buffer.slice(buffer.length - i)).readUInt32LE() == EOCDR)
+            if ((record = buffer.slice(i)).readUInt32LE() == EOCDR)
             {
-                console.info1('Found Start of ECD Record ' + i + ' bytes from end of file');
+                if (record.readUInt32LE(16) + record.readUInt32LE(12) > _eocdr.self._len) { continue; }
+                console.info1('Found Start of ECD Record ' + (bytesRead - i) + ' bytes from end of file');
                 console.info1('-------------------------');
                 console.info1('  Disk #: ' + record.readUInt16LE(4));
                 console.info1('  Number of Central Directory Records on this disc: ' + record.readUInt16LE(8));
@@ -431,14 +450,15 @@ function read(path)
                 console.info1('  Central Directory Records should be at offset: ' + record.readUInt32LE(16));
 
                 require('fs').read(_eocdr.self._fd, { buffer: Buffer.alloc(record.readUInt32LE(12)), position: record.readUInt32LE(16) }, _eocdr.self._cdr);
-                break;
+                return;
             }
         }
-
+        _eocdr.self._fail('Not a zip file');
     };
     ret._cdr.self = ret;
     ret._eocdr.self = ret;
-    require('fs').read(ret._fd, { buffer: Buffer.alloc(100), position: ret._len - 100 }, ret._eocdr);
+    var tail = ret._len < 65557 ? ret._len : 65557;
+    require('fs').read(ret._fd, { buffer: Buffer.alloc(tail), position: ret._len - tail }, ret._eocdr);
     return(ret);
 }
 
