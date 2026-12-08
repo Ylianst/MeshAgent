@@ -143,6 +143,7 @@ typedef struct ILibDuktape_net_WindowsIPC
 #define ILibDuktape_IPAddress_SockAddr			"\xFF_IPAddress_SockAddr"
 #define ILibDuktape_net_server_metadata			"\xFF_net_server_metadata"
 #define ILibDuktape_net_server_IPCPath			"\xFF_net_server_IPCPath"
+#define ILibDuktape_net_server_sockets			"\xFF_net_server_sockets"
 
 extern void ILibAsyncServerSocket_RemoveFromChain(ILibAsyncServerSocket_ServerModule serverModule);
 
@@ -935,11 +936,19 @@ void ILibDuktape_net_server_OnConnect(ILibAsyncServerSocket_ServerModule AsyncSe
 	session->stream = ILibDuktape_DuplexStream_InitEx(ptr->ctx, ILibDuktape_net_server_WriteSink, ILibDuktape_net_server_EndSink,
 		ILibDuktape_net_server_PauseSink, ILibDuktape_net_server_ResumeSink, ILibDuktape_net_server_unshiftSink, session);
 
+	// Only native code references a connected socket, so the server holds it until it disconnects. Otherwise
+	// a GC can finalize it mid connection, along with what it pipes into (the HttpStream of an http.server)
+	duk_get_prop_string(ptr->ctx, -3, ILibDuktape_net_server_sockets);					// [emit][this][connection][sock][sockets]
+	duk_dup(ptr->ctx, -2);																// [emit][this][connection][sock][sockets][sock]
+	duk_put_prop_string(ptr->ctx, -2, Duktape_GetStashKey(session));					// [emit][this][connection][sock][sockets]
+	duk_pop(ptr->ctx);																	// [emit][this][connection][sock]
+
 	if (duk_pcall_method(ptr->ctx, 2) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ptr->ctx, (isTLS ? "tls.server.OnSecureConnection(): Exception" : "net.server.OnConnect(): Exception")); }
 	duk_pop(ptr->ctx);																	// ...
 }
 void ILibDuktape_net_server_OnDisconnect(ILibAsyncServerSocket_ServerModule AsyncServerSocketModule, ILibAsyncServerSocket_ConnectionToken ConnectionToken, void *user)
 {
+	ILibDuktape_net_server *ptr = (ILibDuktape_net_server*)((void**)ILibMemory_GetExtraMemory(AsyncServerSocketModule, ILibMemory_ASYNCSERVERSOCKET_CONTAINERSIZE))[0];
 	ILibDuktape_net_server_session *session = (ILibDuktape_net_server_session*)user;
 	if (!ILibMemory_CanaryOK(session)) { return; }
 
@@ -947,6 +956,17 @@ void ILibDuktape_net_server_OnDisconnect(ILibAsyncServerSocket_ServerModule Asyn
 	{
 		ILibDuktape_DuplexStream_Closed(session->stream);
 		session->connection = NULL;
+
+		// Releasing the hold can finalize the socket, so session must not be touched after this
+		if (ILibMemory_CanaryOK(ptr))
+		{
+			duk_push_heapptr(ptr->ctx, ptr->self);											// [server]
+			if (duk_get_prop_string(ptr->ctx, -1, ILibDuktape_net_server_sockets))			// [server][sockets]
+			{
+				duk_del_prop_string(ptr->ctx, -1, Duktape_GetStashKey(session));
+			}
+			duk_pop_2(ptr->ctx);															// ...
+		}
 	}
 }
 void ILibDuktape_net_server_OnReceive(ILibAsyncServerSocket_ServerModule AsyncServerSocketModule, ILibAsyncServerSocket_ConnectionToken ConnectionToken, char* buffer, int *p_beginPointer, int endPointer, ILibAsyncServerSocket_OnInterrupt *OnInterrupt, void **user, int *PAUSE)
@@ -1834,6 +1854,8 @@ duk_ret_t ILibDuktape_net_createServer(duk_context *ctx)
 	}
 	server = Duktape_PushBuffer(ctx, sizeof(ILibDuktape_net_server));			// [server][fbuffer]
 	duk_put_prop_string(ctx, -2, ILibDuktape_net_Server_buffer);				// [server]
+	duk_push_object(ctx);														// [server][sockets]
+	duk_put_prop_string(ctx, -2, ILibDuktape_net_server_sockets);				// [server]
 	
 	server->isTLS = isTLS;
 	server->self = duk_get_heapptr(ctx, -1);
