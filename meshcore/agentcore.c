@@ -1716,10 +1716,28 @@ duk_ret_t ILibDuktape_MeshAgent_eval(duk_context *ctx)
 duk_context* ScriptEngine_Stop(MeshAgentHostContainer *agent, char *contextGUID);
 
 int dumpcount = 0;
+void ILibDuktape_MeshAgent_dumpCoreModuleEx(void *chain, void *user);
+void ILibDuktape_MeshAgent_dumpCoreModule_Retry(void *obj)
+{
+	MeshAgentHostContainer* agentHost = (MeshAgentHostContainer*)((void**)obj)[0];
+	ILibMemory_Free(obj);
+	ILibDuktape_MeshAgent_dumpCoreModuleEx(agentHost->chain, agentHost);
+}
 void ILibDuktape_MeshAgent_dumpCoreModuleEx(void *chain, void *user)
 {
 	MeshAgentHostContainer* agentHost = (MeshAgentHostContainer*)user;
 	char *CoreModule;
+
+	if (ILibChain_GetContinuationState(chain) != ILibChain_ContinuationState_INACTIVE)
+	{
+		// A nested chain loop (waitExit(), promise.wait()) is running, so the JS that started it is still on the stack.
+		// Check again in a bit: a 0 ms timer would keep that loop from blocking, and keying the timer on agentHost
+		// would replace the other timers that use it.
+		void **retry = (void**)ILibMemory_SmartAllocate(sizeof(void*));
+		retry[0] = agentHost;
+		ILibLifeTime_AddEx(ILibGetBaseTimer(chain), retry, 100, ILibDuktape_MeshAgent_dumpCoreModule_Retry, ILibMemory_Free);
+		return;
+	}
 
 	ScriptEngine_Stop((MeshAgentHostContainer*)user, MeshAgent_JavaCore_ContextGuid);
 	printf("CoreModule was manually dumped %d times, restarting!\n", ++dumpcount);
@@ -3000,6 +3018,16 @@ static const char* MeshCommand_Name(unsigned short command)
 	}
 }
 
+void MeshServer_ProcessCommand_Retry(void *obj)
+{
+	MeshAgentHostContainer *agent = (MeshAgentHostContainer*)((void**)obj)[0];
+	ILibWebClient_StateObject wcdo = (ILibWebClient_StateObject)((void**)obj)[1];
+
+	// If that connection is gone, the server sends the core again when we reconnect
+	if (agent->controlChannel == wcdo) { MeshServer_ProcessCommand(wcdo, agent, (char*)obj + (2 * sizeof(void*)), (int)(ILibMemory_Size(obj) - (2 * sizeof(void*)))); }
+	ILibMemory_Free(obj);
+}
+
 // Process MeshCentral server commands.
 void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAgentHostContainer *agent, char *cmd, int cmdLen)
 {
@@ -3289,6 +3317,17 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 
 			// If the agent is running with a local core, ignore this command
 			if (agent->localScript != 0) break;
+
+			if (ILibChain_GetContinuationState(agent->chain) != ILibChain_ContinuationState_INACTIVE)
+			{
+				// Same as restartCore(), the core can't be stopped from inside a nested chain loop
+				void **retry = (void**)ILibMemory_SmartAllocate((2 * sizeof(void*)) + cmdLen);
+				retry[0] = agent;
+				retry[1] = WebStateObject;
+				memcpy_s((char*)retry + (2 * sizeof(void*)), cmdLen, cmd, cmdLen);
+				ILibLifeTime_AddEx(ILibGetBaseTimer(agent->chain), retry, 100, MeshServer_ProcessCommand_Retry, ILibMemory_Free);
+				break;
+			}
 
 			if (cmdLen > sizeof(MeshCommand_BinaryPacket_CoreModule)) // Setup a new mesh core. 
 			{
