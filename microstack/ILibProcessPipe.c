@@ -418,6 +418,8 @@ void ILibProcessPipe_FreePipe(ILibProcessPipe_Pipe pipe)
 #else
 	if (pipeObject->manager != NULL)
 	{
+		// Spawn, resume and a backed up write queue a reader start for the pipe, which can still be pending
+		ILibLifeTime_Remove(ILibGetBaseTimer(pipeObject->manager->ChainLink.ParentChain), pipeObject);
 		void *node = ILibLinkedList_GetNode_Search(pipeObject->manager->ActivePipes, NULL, pipeObject);
 		if (node != NULL)
 		{
@@ -569,6 +571,8 @@ void ILibProcessPipe_Process_BrokenPipeSink_DestroyHandler(void *object)
 		p->reaped = 1;
 		p->exitCode = result < 0 ? -1 : (WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 	}
+	// No longer queued; a HardKill() from the handlers below leaves the teardown to this call
+	p->exiting = 2;
 	if (p->stdOut != NULL && !p->stdOut->PAUSED) { ILibProcessPipe_Process_ReadHandler(p->stdOut); }
 	if (p->stdErr != NULL && !p->stdErr->PAUSED) { ILibProcessPipe_Process_ReadHandler(p->stdErr); }
 	if (p->exitHandler != NULL) { p->exitHandler(p, p->exitCode, p->userObject); }
@@ -618,6 +622,10 @@ void ILibProcessPipe_Process_HardKill(ILibProcessPipe_Process p)
 	if (!ILibMemory_CanaryOK(p)) { return; }
 
 	ILibProcessPipe_Process_SoftKill(p);
+#ifndef WIN32
+	// The owner is going away and its manager is removed right after, so a queued exit check must not run later
+	if (((ILibProcessPipe_Process_Object*)p)->exiting == 1) { ((ILibProcessPipe_Process_Object*)p)->exiting = 0; }
+#endif
 	ILibProcessPipe_Process_Destroy(p);
 }
 
