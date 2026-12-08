@@ -1615,7 +1615,8 @@ duk_ret_t ILibDuktape_net_server_listen(duk_context *ctx)
 			duk_dup(ctx, -1);												// [server][metadata][clone]
 			duk_put_prop_string(ctx, -3, ILibDuktape_net_server_metadata);	// [server][metadata]
 		}
-		ILibChain_Link_SetMetadata(server->server, (char*)duk_get_string(ctx, -1));
+		// The link frees its metadata, and its removal can run after this heap is gone
+		ILibChain_Link_SetMetadata(server->server, ILibMemory_SmartAllocate_FromString((char*)duk_get_string(ctx, -1)));
 		duk_pop(ctx);
 	}
 
