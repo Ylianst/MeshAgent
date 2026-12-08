@@ -919,6 +919,12 @@ typedef struct LifeTimeMonitorData
 	uint32_t line;
 	char *metadata;
 }LifeTimeMonitorData;
+// A callback that runs the chain again, as waitExit() does, starts another pass while the outer one still holds its triggers
+typedef struct ILibLifeTime_ActivePass
+{
+	void *events;
+	struct ILibLifeTime_ActivePass *outer;
+}ILibLifeTime_ActivePass;
 struct ILibLifeTime
 {
 	ILibChain_Link ChainLink;
@@ -929,7 +935,7 @@ struct ILibLifeTime
 	
 	void *DeleteList;
 	void *ObjectList;
-	void *ActiveList;
+	ILibLifeTime_ActivePass *ActiveList;
 	int ObjectCount;
 };
 
@@ -7933,6 +7939,7 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 	long long CurrentTick;
 	struct LifeTimeMonitorData *EVT, *Temp = NULL;
 	struct ILibLifeTime *LifeTimeMonitor = (struct ILibLifeTime*)LifeTimeMonitorObject;
+	ILibLifeTime_ActivePass pass;
 
 	UNREFERENCED_PARAMETER( readset );
 	UNREFERENCED_PARAMETER( writeset );
@@ -7965,7 +7972,9 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 	LifeTimeMonitor->NextTriggerTick = -1;
 
 	// This is an optimization. We are going to create the root of this linked list on the stack instead of the heap.
-	LifeTimeMonitor->ActiveList = (EventQueue = ILibMemory_AllocateA(sizeof(ILibLinkedListNode_Root)));
+	pass.events = EventQueue = ILibMemory_AllocateA(sizeof(ILibLinkedListNode_Root));
+	pass.outer = LifeTimeMonitor->ActiveList;
+	LifeTimeMonitor->ActiveList = &pass;
 
 	ILibLinkedList_Lock(LifeTimeMonitor->ObjectList);
 	node = ILibLinkedList_GetNode_Head(LifeTimeMonitor->ObjectList);
@@ -8005,7 +8014,7 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 		ILibMemory_Free(EVT);
 		node = ILibQueue_DeQueue(EventQueue);
 	}
-	LifeTimeMonitor->ActiveList = NULL;
+	LifeTimeMonitor->ActiveList = pass.outer;
 
 	// Compute how much time until next trigger
 	if (LifeTimeMonitor->NextTriggerTick != -1 && *blocktime > (int)(LifeTimeMonitor->NextTriggerTick - CurrentTick))
@@ -8028,6 +8037,7 @@ int ILibLifeTime_Remove(void *LifeTimeToken, void *data)
 	void *node;
 	struct LifeTimeMonitorData *evt;
 	struct ILibLifeTime *UPnPLifeTime = (struct ILibLifeTime*)LifeTimeToken;
+	ILibLifeTime_ActivePass *pass;
 	void *EventQueue;
 
 	if (UPnPLifeTime == NULL || UPnPLifeTime->ObjectList == NULL) return(0);
@@ -8092,12 +8102,12 @@ int ILibLifeTime_Remove(void *LifeTimeToken, void *data)
 	}
 	ILibLinkedList_UnLock(UPnPLifeTime->ObjectList);
 
-	if (UPnPLifeTime->ActiveList != NULL)
+	for (pass = UPnPLifeTime->ActiveList; pass != NULL; pass = pass->outer)
 	{
 		// 
 		// We were called from a Timer Dispatch, but since we are on the same thread, we are ok to modify this Queue
 		//
-		node = ILibLinkedList_GetNode_Head(UPnPLifeTime->ActiveList);
+		node = ILibLinkedList_GetNode_Head(pass->events);
 		while (node != NULL)
 		{
 			evt = (struct LifeTimeMonitorData*)ILibLinkedList_GetDataFromNode(node);
