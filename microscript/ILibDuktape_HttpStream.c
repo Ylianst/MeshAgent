@@ -3366,6 +3366,8 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 
 				val = ILibGetHeaderLineEx(header, "Expect", 6, &valLen);
 				expectContinue = val != NULL && valLen == 12 && strncasecmp(val, "100-Continue", 12) == 0;
+				// RFC 9110 10.1.1: a 100-continue expectation in an HTTP/1.0 request is ignored, so it is a plain request
+				if (expectContinue && header->VersionLength == 3 && strncmp(header->Version, "1.0", 3) == 0) { val = NULL; expectContinue = 0; }
 				if (expectContinue || (val != NULL && !ILibDuktape_EventEmitter_HasListenersEx(ctx, -1, "checkExpectation")))
 				{
 					if (expectContinue)
