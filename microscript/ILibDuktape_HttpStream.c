@@ -3852,13 +3852,14 @@ duk_ret_t ILibDuktape_HttpStream_Agent_keepSocketAlive(duk_context *ctx)
 }
 void ILibDuktape_HttpStream_Agent_reuseSocketEx(duk_context *ctx, void ** args, int argsLen)
 {
-	duk_push_this(ctx);									// [immediate]
-	duk_del_prop_string(ctx, -1, "CR");
-	duk_del_prop_string(ctx, -1, "Socket");
-	duk_pop(ctx);										// ...
-
 	duk_push_heapptr(ctx, args[1]);						// [clientRequest]
 	duk_push_heapptr(ctx, args[0]);						// [clientRequest][socket]
+
+	// Only after they are on the stack: these may be the last references
+	duk_push_this(ctx);									// [clientRequest][socket][immediate]
+	duk_del_prop_string(ctx, -1, "CR");
+	duk_del_prop_string(ctx, -1, "Socket");
+	duk_pop(ctx);										// [clientRequest][socket]
 
 	duk_get_prop_string(ctx, -1, "setTimeout");			// [clientRequest][socket][setTimeout]
 	duk_dup(ctx, -2);									// [clientRequest][socket][setTimeout][this]
@@ -3877,7 +3878,17 @@ void ILibDuktape_HttpStream_Agent_reuseSocketEx(duk_context *ctx, void ** args, 
 duk_ret_t ILibDuktape_HttpStream_Agent_reuseSocket(duk_context *ctx)
 {
 	// Yield to the next loop, before we emit a 'socket' event, because emitting this event before anyone has the clientRequest object is pointless
-	ILibDuktape_Immediate(ctx, (void*[]) { duk_get_heapptr(ctx, 0), duk_get_heapptr(ctx, 1) }, 2, ILibDuktape_HttpStream_Agent_reuseSocketEx);
+	void *imm = ILibDuktape_Immediate(ctx, (void*[]) { duk_get_heapptr(ctx, 0), duk_get_heapptr(ctx, 1) }, 2, ILibDuktape_HttpStream_Agent_reuseSocketEx);
+	if (imm != NULL)
+	{
+		// The immediate only has raw pointers, and often nothing else holds the request until it runs
+		duk_push_heapptr(ctx, imm);				// [immediate]
+		duk_dup(ctx, 1);						// [immediate][clientRequest]
+		duk_put_prop_string(ctx, -2, "CR");		// [immediate]
+		duk_dup(ctx, 0);						// [immediate][socket]
+		duk_put_prop_string(ctx, -2, "Socket");	// [immediate]
+		duk_pop(ctx);							// ...
+	}
 	return(0);
 }
 duk_ret_t ILibDuktape_HttpStream_Agent_createConnection_eventSink(duk_context *ctx)
