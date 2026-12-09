@@ -388,6 +388,13 @@ void KVM_InitMouseCursors(void *pendingPackets)
 	buffer[4] = (char)((GetKeyState(0x90) & 0x1) | ((GetKeyState(0x91) & 0x1) << 1) | ((GetKeyState(0x14) & 0x1) << 2));
 	ILibQueue_EnQueue(pendingPackets, buffer);
 
+	// SendInput() knows the right-hand modifier codes, so the viewer sends right Shift and AltGr as those
+	buffer = (char*)ILibMemory_SmartAllocate(6);
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_KEY_CAPS);		// Write the type
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)6);					// Write the size
+	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)KVM_KEY_CAPS_RIGHT_MODIFIERS);
+	ILibQueue_EnQueue(pendingPackets, buffer);
+
 	KVM_InitMessagePump();
 }
 
