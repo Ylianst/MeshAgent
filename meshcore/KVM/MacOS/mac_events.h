@@ -378,5 +378,9 @@ struct keymap_t {
 extern void MouseAction(double absX, double absY, int button, short wheel);
 extern void KeyAction(unsigned char vk, int up);
 extern void KeyActionUnicode(uint16_t unicode, int up);
+// Releases every key that was pressed for the viewer and is still down
+extern void kvm_keys_release_all(void);
+// Releases modifiers that are down system-wide but were not pressed by this process
+extern void kvm_keys_release_stale(void);
 
 #endif /* LINUX_EVENTS_H_ */
