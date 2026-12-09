@@ -2578,6 +2578,23 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink(struct ILibDuktape_WritableSt
 		}
 	}
 }
+int ILibDuktape_HttpStream_ServerResponse_HasHeader(duk_context *ctx, void *headers, char *name, duk_size_t nameLen)
+{
+	char *key;
+	duk_size_t keyLen;
+	int retVal = 0;
+
+	duk_push_heapptr(ctx, headers);							// [headers]
+	duk_enum(ctx, -1, DUK_ENUM_OWN_PROPERTIES_ONLY);		// [headers][enum]
+	while (retVal == 0 && duk_next(ctx, -1, 0))				// [headers][enum][key]
+	{
+		key = (char*)duk_get_lstring(ctx, -1, &keyLen);
+		retVal = keyLen == nameLen && strncasecmp(key, name, keyLen) == 0;
+		duk_pop(ctx);										// [headers][enum]
+	}
+	duk_pop_2(ctx);											// ...
+	return(retVal);
+}
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 {
 	int nargs = duk_get_top(ctx);
@@ -2596,6 +2613,38 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 	{
 		if (duk_is_string(ctx, i)) { statusMessage = (char*)duk_get_lstring(ctx, i, &statusMessageLen); }
 		if (duk_is_object(ctx, i)) { headers = duk_require_heapptr(ctx, i); }
+	}
+	if (statusCode >= 200)
+	{
+		// Headers from setHeader() go out too, unless one of the same name was passed here. Not on 1xx answers, those
+		// headers belong to the final one
+		duk_push_this(ctx);														// [SR]
+		duk_get_prop_string(ctx, -1, ILibDuktape_SR2ImplicitHeaders);			// [SR][implicit]
+		if (headers == NULL)
+		{
+			headers = duk_get_heapptr(ctx, -1);
+		}
+		else if (headers != duk_get_heapptr(ctx, -1))
+		{
+			duk_push_object(ctx);												// [SR][implicit][merged]
+			duk_enum(ctx, -2, DUK_ENUM_OWN_PROPERTIES_ONLY);					// [SR][implicit][merged][enum]
+			while (duk_next(ctx, -1, 1))										// [SR][implicit][merged][enum][key][value]
+			{
+				char *key;
+				duk_size_t keyLen;
+				key = (char*)duk_get_lstring(ctx, -2, &keyLen);
+				if (ILibDuktape_HttpStream_ServerResponse_HasHeader(ctx, headers, key, keyLen)) { duk_pop_2(ctx); } else { duk_put_prop(ctx, -4); }
+			}
+			duk_pop(ctx);														// [SR][implicit][merged]
+			duk_push_heapptr(ctx, headers);										// [SR][implicit][merged][headers]
+			duk_enum(ctx, -1, DUK_ENUM_OWN_PROPERTIES_ONLY);					// [SR][implicit][merged][headers][enum]
+			while (duk_next(ctx, -1, 1))										// [SR][implicit][merged][headers][enum][key][value]
+			{
+				duk_put_prop(ctx, -5);											// [SR][implicit][merged][headers][enum]
+			}
+			duk_pop_2(ctx);														// [SR][implicit][merged]
+			headers = duk_get_heapptr(ctx, -1);
+		}
 	}
 
 	if (statusMessage == NULL)
