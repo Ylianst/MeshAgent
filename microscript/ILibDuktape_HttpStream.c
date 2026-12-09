@@ -2787,12 +2787,18 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_Digest_SendUnauthorized(duk_cont
 }
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeContinue(duk_context *ctx)
 {
-	duk_push_this(ctx);							// [serverResponse]
-	duk_get_prop_string(ctx, -1, "writeHead");	// [serverResponse][writeHead]
-	duk_swap_top(ctx, -2);						// [writeHead][this]
-	duk_push_int(ctx, 100);						// [writeHead][this][100]
-	duk_push_string(ctx, "Continue");			// [writeHead][this][100][continue]
-	duk_call_method(ctx, 2);
+	char tmp[] = "HTTP/1.1 100 Continue\r\n\r\n";
+
+	// Interim response, written straight to the connection: going through writeHead() would mark the response's own
+	// head as sent, and the real status line and headers would never go out
+	duk_push_this(ctx);																// [SR]
+	duk_push_external_buffer(ctx);													// [SR][ext]
+	duk_config_buffer(ctx, -1, tmp, sizeof(tmp) - 1);
+	duk_get_prop_string(ctx, -2, ILibDuktape_SR2WS);								// [SR][ext][WS]
+	duk_get_prop_string(ctx, -1, "write");											// [SR][ext][WS][write]
+	duk_swap_top(ctx, -2);															// [SR][ext][write][this]
+	duk_push_buffer_object(ctx, -3, 0, sizeof(tmp) - 1, DUK_BUFOBJ_NODEJS_BUFFER);	// [SR][ext][write][this][buffer]
+	duk_call_method(ctx, 1);														// [SR][ext][retVal]
 	return(0);
 }
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_Finalizer(duk_context *ctx)
