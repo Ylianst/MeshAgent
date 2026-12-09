@@ -136,6 +136,7 @@ typedef struct ILibDuktape_HttpStream_ServerResponse_State
 	int implicitHeaderHandling;
 	int chunkSupported;
 	int contentLengthSpecified;
+	int headRequest;
 }ILibDuktape_HttpStream_ServerResponse_State;
 typedef struct ILibDuktape_HttpStream_ServerResponse_BufferedImplicit_State
 {
@@ -2343,6 +2344,12 @@ void ILibDuktape_HttpStream_ServerResponse_WriteSink_Chain(void *chain, void *us
 ILibTransport_DoneState ILibDuktape_HttpStream_ServerResponse_WriteSink(struct ILibDuktape_WritableStream *stream, char *buffer, int bufferLen, void *user)
 {
 	ILibDuktape_HttpStream_ServerResponse_State *state = (ILibDuktape_HttpStream_ServerResponse_State*)user;
+	if (state->headRequest)
+	{
+		// No body for HEAD, but the implicit head still gets the length a GET would get
+		if (!state->implicitHeaderHandling) { return(ILibTransport_DoneState_COMPLETE); }
+		bufferLen = 0;
+	}
 	if (state->implicitHeaderHandling)
 	{
 		state->implicitHeaderHandling = 0;
@@ -2491,7 +2498,7 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink_ZeroChunk_Chain(void *chain, 
 {
 	ILibDuktape_HttpStream_ServerResponse_State *state = (ILibDuktape_HttpStream_ServerResponse_State*)user;
 	
-	if (state->chunkSupported && !state->contentLengthSpecified)
+	if (state->chunkSupported && !state->contentLengthSpecified && !state->headRequest)
 	{
 		// Send zero size chunk
 		char tmp[] = "0\r\n\r\n";
@@ -2829,6 +2836,7 @@ void ILibDuktape_HttpStream_ServerResponse_PUSH(duk_context *ctx, void* writeStr
 	state->writeStream = writeStream;
 	state->nativeWriteStream = ILibDuktape_DuplexStream_GetNativeWritable(ctx, writeStream);
 	state->chunkSupported = header != NULL ? ILibDuktape_Headers_IsChunkSupported(header) : 0;
+	state->headRequest = header != NULL && header->DirectiveLength == 4 && strncasecmp(header->Directive, "HEAD", 4) == 0;
 	duk_push_object(ctx);																					// [resp][implicitHeaders]
 	duk_put_prop_string(ctx, -2, ILibDuktape_SR2ImplicitHeaders);											// [resp]
 	
