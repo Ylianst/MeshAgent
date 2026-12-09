@@ -2208,6 +2208,9 @@ void ILibDuktape_HttpStream_EndSink(ILibDuktape_DuplexStream *stream, void *user
 void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, void *user)
 {
 	int retVal;
+	int contentLengthSpecified = 0, transferEncodingSpecified = 0;
+	char *key;
+	duk_size_t keyLen;
 	ILibDuktape_HttpStream_ServerResponse_BufferedImplicit_State *state = (ILibDuktape_HttpStream_ServerResponse_BufferedImplicit_State*)user;
 	if (!ILibMemory_CanaryOK(state->serverResponseStream)) { free(user); return; }
 
@@ -2218,7 +2221,18 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	duk_get_prop_string(state->ctx, -1, "statusCode");						// [writeHead][this][statusCode]
 	duk_get_prop_string(state->ctx, -2, "statusMessage");					// [writeHead][this][statusCode][statusMessage]
 	duk_get_prop_string(state->ctx, -3, ILibDuktape_SR2ImplicitHeaders);	// [writeHead][this][statusCode][statusMessage][headers]
-	if (state->endBytes >= 0) // -1: Unknown, 0: No Data, >0: Content-Length
+	duk_enum(state->ctx, -1, DUK_ENUM_OWN_PROPERTIES_ONLY);					// [writeHead][this][statusCode][statusMessage][headers][enum]
+	while (duk_next(state->ctx, -1, 0))										// [writeHead][this][statusCode][statusMessage][headers][enum][key]
+	{
+		key = (char*)duk_get_lstring(state->ctx, -1, &keyLen);
+		if (keyLen == 14 && strncasecmp(key, "Content-Length", 14) == 0) { contentLengthSpecified = 1; }
+		if (keyLen == 17 && strncasecmp(key, "Transfer-Encoding", 17) == 0) { transferEncodingSpecified = 1; }
+		duk_pop(state->ctx);												// [writeHead][this][statusCode][statusMessage][headers][enum]
+	}
+	duk_pop(state->ctx);													// [writeHead][this][statusCode][statusMessage][headers]
+
+	// The framing set with setHeader() stays: no implicit Content-Length or Transfer-Encoding goes next to it
+	if (state->endBytes >= 0 && !transferEncodingSpecified) // -1: Unknown, 0: No Data, >0: Content-Length
 	{
 		duk_push_string(state->ctx, "Content-Length");						// [writeHead][this][statusCode][statusMessage][headers][name]
 		duk_push_int(state->ctx, state->endBytes);							// [writeHead][this][statusCode][statusMessage][headers][name][value]
@@ -2226,7 +2240,7 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	}
 	else
 	{
-		if (state->chunk)
+		if (state->chunk && !contentLengthSpecified && !transferEncodingSpecified)
 		{
 			duk_push_string(state->ctx, "Transfer-Encoding");					// [writeHead][this][statusCode][statusMessage][headers][name]
 			duk_push_string(state->ctx, "chunked");								// [writeHead][this][statusCode][statusMessage][headers][name][value]
@@ -2243,7 +2257,8 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 		duk_get_prop_string(state->ctx, -1, "write");												// [ext][stream][write]
 		duk_swap_top(state->ctx, -2);																// [ext][write][this]
 
-		if (state->endBytes > 0 || state->chunk == 0)
+		// writeHead() just set contentLengthSpecified from the headers it sent
+		if (((ILibDuktape_HttpStream_ServerResponse_State*)((ILibDuktape_WritableStream*)state->serverResponseStream)->WriteSink_User)->contentLengthSpecified || state->chunk == 0)
 		{
 			// We can just directly write the data
 			duk_config_buffer(state->ctx, -3, state->buffer, state->bufferLen);
