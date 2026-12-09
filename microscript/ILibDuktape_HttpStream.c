@@ -3434,6 +3434,7 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 					{
 						MD5_Update(&(data->entityHashCtx), bodyBuffer + *beginPointer, endPointer);
 						ILibDuktape_readableStream_WriteData(data->bodyStream, bodyBuffer + *beginPointer, endPointer);
+						*beginPointer += endPointer;
 					}
 				}
 			}
