@@ -1771,7 +1771,8 @@ ILibWebClient_DataResults ILibWebClient_OnData(ILibAsyncSocket_SocketModule sock
 							wcdo->BytesLeft = 0;
 						}
 //{{{ <--REMOVE_THIS_FOR_HTTP/1.0_ONLY_SUPPORT }}}
-						if (wcdo->Server != 0 && wcdo->BytesLeft == -1 && wcdo->Chunked == 0)
+						// Not for 2 (client http streams): a response without a length runs until the connection closes
+						if (wcdo->Server == 1 && wcdo->BytesLeft == -1 && wcdo->Chunked == 0)
 						{
 							//
 							// This request has no body
