@@ -3090,6 +3090,13 @@ void *kvm_server_mainloop_drm(void *parm)
 		((unsigned short*)ksbuf)[1] = (unsigned short)htons((unsigned short)5);
 		ksbuf[4] = (char)kvm_events_evdev_lock_state();
 		ignore_result(kvm_drm_slave_write(ksbuf, sizeof(ksbuf)));
+
+		// The right-hand modifier codes are known, so the viewer sends right Shift and AltGr as those
+		char capsbuf[6];
+		((unsigned short*)capsbuf)[0] = (unsigned short)htons((unsigned short)MNG_KVM_KEY_CAPS);
+		((unsigned short*)capsbuf)[1] = (unsigned short)htons((unsigned short)6);
+		((unsigned short*)capsbuf)[2] = (unsigned short)htons((unsigned short)KVM_KEY_CAPS_RIGHT_MODIFIERS);
+		ignore_result(kvm_drm_slave_write(capsbuf, sizeof(capsbuf)));
 	}
 	CURRENT_DISPLAY_ID = 0;
 	SCREEN_NUM = 0;

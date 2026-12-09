@@ -833,6 +833,16 @@ int kvm_init(int displayNo)
 		if (logFile) { fprintf(logFile, "Keyboard Initial State: NUM[%d], SCROLL[%d], CAPS[%d]\n", (ptr.mods & 16) == 16, (ptr.mods & 32) == 32, (ptr.mods & 2) == 2); fflush(logFile); }
 	}
 
+	if (g_enableEvents)
+	{
+		// The right-hand modifier codes are known, so the viewer sends right Shift and AltGr as those
+		char capsbuf[6];
+		((unsigned short*)capsbuf)[0] = (unsigned short)htons((unsigned short)MNG_KVM_KEY_CAPS);		// Write the type
+		((unsigned short*)capsbuf)[1] = (unsigned short)htons((unsigned short)6);					// Write the size
+		((unsigned short*)capsbuf)[2] = (unsigned short)htons((unsigned short)KVM_KEY_CAPS_RIGHT_MODIFIERS);
+		ignore_result(write(slave2master[1], capsbuf, sizeof(capsbuf)));
+	}
+
 	return 0;
 }
 

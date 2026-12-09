@@ -125,6 +125,18 @@ pthread_t kvmthread = (pthread_t)NULL;
 ILibProcessPipe_Process gChildProcess;
 ILibQueue g_messageQ;
 
+// Queues a message for the viewer: the type, the total size and then the payload
+void kvm_queue_message(unsigned short type, const void *payload, unsigned short payloadLen)
+{
+	unsigned char *buffer = ILibMemory_SmartAllocate(4 + payloadLen);
+	((unsigned short*)buffer)[0] = (unsigned short)htons(type);
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)(4 + payloadLen));
+	memcpy(buffer + 4, payload, payloadLen);
+	ILibQueue_Lock(g_messageQ);
+	ILibQueue_EnQueue(g_messageQ, buffer);
+	ILibQueue_UnLock(g_messageQ);
+}
+
 // #define KVMDEBUGENABLED 1
 #ifdef KVMDEBUGENABLED
 static void KvmDebugLog(const char *format, ...)
@@ -193,10 +205,7 @@ int set_kbd_state(int input_state)
 		ios = IOServiceGetMatchingService(kIOMasterPortDefault, (CFDictionaryRef)mdict);
 		if (!ios)
 		{
-			if (mdict)
-			{
-				CFRelease(mdict);
-			}
+			// IOServiceGetMatchingService() has released mdict
 			ILIBLOGMESSAGEX("IOServiceGetMatchingService() failed\n");
 			break;
 		}
@@ -267,10 +276,7 @@ int get_kbd_state()
 		ios = IOServiceGetMatchingService(kIOMasterPortDefault, (CFDictionaryRef)mdict);
 		if (!ios)
 		{
-			if (mdict)
-			{
-				CFRelease(mdict);
-			}
+			// IOServiceGetMatchingService() has released mdict
 			ILIBLOGMESSAGEX("IOServiceGetMatchingService() failed\n");
 			break;
 		}
@@ -350,6 +356,10 @@ int kvm_init()
 	ILibQueue_Lock(g_messageQ);
 	ILibQueue_EnQueue(g_messageQ, buffer);
 	ILibQueue_UnLock(g_messageQ);
+
+	// The key abilities of this agent
+	unsigned short keyCaps = (unsigned short)htons((unsigned short)(KVM_KEY_CAPS_RIGHT_MODIFIERS | KVM_KEY_CAPS_HELD_MODIFIERS));
+	kvm_queue_message(MNG_KVM_KEY_CAPS, &keyCaps, 2);
 	return 0;
 }
 
@@ -515,6 +525,8 @@ void* kvm_mainloopinput(void* param)
 		if (fcntl(STDIN_FILENO, F_SETFL, (O_NONBLOCK | flags) ^ O_NONBLOCK) == -1) { senddebug(-999); }
 	}
 
+	kvm_keys_release_stale();
+
 	while (!g_shutdown)
 	{
 		KvmDebugLog("About to read from IPC Socket\n");
@@ -544,6 +556,8 @@ void* kvm_mainloopinput(void* param)
 		if (ptr == len) { len = 0; ptr = 0; }
 		// TODO: else move the reminder.
 	}
+	// The viewer is gone, so its keys go up
+	kvm_keys_release_all();
 
 	return 0;
 }

@@ -118,6 +118,9 @@ static struct keymap_t g_keymap[] = {
 	{ XK_Control_R,        VK_CONTROL },
 	{ XK_Alt_L,            VK_MENU },
 	{ XK_Alt_R,            VK_MENU },
+	{ XK_Shift_R,          VK_RSHIFT },
+	{ XK_Control_R,        VK_RCONTROL },
+	{ XK_Alt_R,            VK_RMENU },
 	{ XK_Super_L,          VK_LWIN },
 	{ XK_Super_R,          VK_RWIN },
 	{ XK_Menu,             VK_APPS },
@@ -275,6 +278,8 @@ void KeyAction(unsigned char vk, int up, Display *display)
 	{
 		keycode = x11tst_exports->XKeysymToKeycode(display, keysym);
 	}
+	// A layout with AltGr puts ISO_Level3_Shift on the right Alt key and has no Alt_R
+	if (keycode == 0 && vk == VK_RMENU) { keycode = x11tst_exports->XKeysymToKeycode(display, XK_ISO_Level3_Shift); }
 
 	//printf("%x %x %d %d\n", keysym, vk, keycode, up);
 	if (keycode != 0) 
@@ -283,7 +288,7 @@ void KeyAction(unsigned char vk, int up, Display *display)
 
 		if (!x11tst_exports->XTestFakeKeyEvent(display, keycode, !up, 0)) { return; }
 		x11tst_exports->XFlush(display);
-		if (vk == VK_SHIFT) { SHIFT_STATE = !up; }
+		if (vk == VK_SHIFT || vk == VK_RSHIFT) { SHIFT_STATE = !up; }
 	}
 }
 void KeyActionUnicode_UNMAP_ALL(Display *display)
