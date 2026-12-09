@@ -60,7 +60,7 @@ void ILibDuktape_RemoveObjFromTable(duk_context *ctx, duk_idx_t tableIdx, char *
 #define ILibDuktape_HTTP2PipedWritable		"\xFF_HTTP2PipedWritable"
 #define ILibDuktape_HTTPStream2Data			"\xFF_HTTPStream2Data"
 #define ILibDuktape_HTTPStream2HTTP			"\xFF_HTTPStream2HTTP"
-//#define ILibDuktape_HTTPStream2IMSG			"\xFF_HTTPStream2IMSG"
+#define ILibDuktape_HTTPStream2IMSG			"\xFF_HTTPStream2IMSG"
 #define ILibDuktape_HTTPStream2Socket		"\xFF_HTTPStream2Socket"
 #define ILibDuktape_IMSG2HttpStream			"\xFF_IMSG2HttpStream"
 #define ILibDuktape_IMSG2Ptr				"\xFF_IMSG2Ptr"
@@ -220,6 +220,7 @@ void ILibDuktape_serverResponse_resetHttpStream(duk_context *ctx, void *serverRe
 	{
 		ILibDuktape_readableStream_WriteEnd(data->bodyStream);
 		data->bodyStream = NULL;
+		duk_del_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG);
 	}
 
 	duk_set_top(ctx, t);
@@ -3270,7 +3271,13 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 		{ 
 			MD5_Final((unsigned char*)data->entityHash, &(data->entityHashCtx));
 			ILibDuktape_readableStream_WriteEnd(data->bodyStream); 
-			if (ILibMemory_CanaryOK(data)) { data->bodyStream = NULL; }
+			if (ILibMemory_CanaryOK(data))
+			{
+				data->bodyStream = NULL;
+				duk_push_heapptr(ctx, data->DS->ParentObject);					// [httpStream]
+				duk_del_prop_string(ctx, -1, ILibDuktape_HTTPStream2IMSG);
+				duk_pop(ctx);													// ...
+			}
 		}
 		return;
 	}
@@ -3374,8 +3381,8 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 							duk_push_string(ctx, "checkContinue");																									// [emit][this][checkContinue]
 							ILibDuktape_HttpStream_IncomingMessage_PUSH(ctx, header, data->DS->ParentObject);														// [emit][this][checkContinue][imsg]
 							data->bodyStream = ILibDuktape_ReadableStream_InitEx(ctx, ILibDuktape_HttpStream_IncomingMessage_PauseSink, ILibDuktape_HttpStream_IncomingMessage_ResumeSink, ILibDuktape_HttpStream_IncomingMessage_UnshiftBytes, data);
-							//duk_dup(ctx, -3); duk_dup(ctx, -2);																									// [emit][this][checkContinue][imsg][httpstream][imsg]
-							//duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG); duk_pop(ctx);																// [emit][this][checkContinue][imsg]
+							duk_dup(ctx, -3); duk_dup(ctx, -2);																										// [emit][this][checkContinue][imsg][httpstream][imsg]
+							duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG); duk_pop(ctx);																// [emit][this][checkContinue][imsg]
 
 							// Setup an infrastructure event, to remove all subscribers when done
 							duk_events_setup_on(ctx, -1, "end", ILibDuktape_HttpStream_IMSG_EndSink);
@@ -3398,8 +3405,8 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 							duk_push_string(ctx, "request");																									// [emit][this][request]
 							ILibDuktape_HttpStream_IncomingMessage_PUSH(ctx, header, data->DS->ParentObject);													// [emit][this][request][imsg]
 							data->bodyStream = ILibDuktape_ReadableStream_InitEx(ctx, ILibDuktape_HttpStream_IncomingMessage_PauseSink, ILibDuktape_HttpStream_IncomingMessage_ResumeSink, ILibDuktape_HttpStream_IncomingMessage_UnshiftBytes, data);
-							//duk_dup(ctx, -3); duk_dup(ctx, -2);																								// [emit][this][request][imsg][httpstream][imsg]
-							//duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG); duk_pop(ctx);															// [emit][this][request][imsg]
+							duk_dup(ctx, -3); duk_dup(ctx, -2);																									// [emit][this][request][imsg][httpstream][imsg]
+							duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG); duk_pop(ctx);															// [emit][this][request][imsg]
 							
 							// Setup an infrastructure event, to remove all subscribers when done
 							duk_events_setup_on(ctx, -1, "end", ILibDuktape_HttpStream_IMSG_EndSink);
@@ -3419,6 +3426,8 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 					ILibDuktape_HttpStream_IncomingMessage_PUSH(ctx, header, data->DS->ParentObject);											// [emit][this][request][imsg]
 					data->bodyStream = ILibDuktape_ReadableStream_InitEx(ctx, ILibDuktape_HttpStream_IncomingMessage_PauseSink, ILibDuktape_HttpStream_IncomingMessage_ResumeSink, ILibDuktape_HttpStream_IncomingMessage_UnshiftBytes, data);
 					ILibDuktape_CreateEventWithGetter_SetEnumerable(ctx, "md5", ILibDuktape_HttpStream_md5, 1);
+					duk_dup(ctx, -3); duk_dup(ctx, -2);																							// [emit][this][request][imsg][httpstream][imsg]
+					duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG); duk_pop(ctx);													// [emit][this][request][imsg]
 
 					// Setup an infrastructure event, to remove all subscribers when done
 					duk_events_setup_on(ctx, -1, "end", ILibDuktape_HttpStream_IMSG_EndSink);
@@ -3486,10 +3495,11 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 				duk_push_true(ctx); duk_put_prop_string(ctx, -2, ILibDuktape_EventEmitter_InfrastructureEvent);
 				duk_pcall_method(ctx, 2); duk_pop(ctx);
 
-				//duk_dup(ctx, -3);																	// [emit][this][response][imsg][httpstream]
-				//duk_dup(ctx, -2);																	// [emit][this][response][imsg][httpstream][imsg]
-				//duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG);						// [emit][this][response][imsg][httpstream]
-				//duk_pop(ctx);																		// [emit][this][response][imsg]
+				// Kept until its body ends: collected sooner, its finalizer would end it and the socket would be reused mid-body
+				duk_dup(ctx, -3);																	// [emit][this][response][imsg][httpstream]
+				duk_dup(ctx, -2);																	// [emit][this][response][imsg][httpstream][imsg]
+				duk_put_prop_string(ctx, -2, ILibDuktape_HTTPStream2IMSG);							// [emit][this][response][imsg][httpstream]
+				duk_pop(ctx);																		// [emit][this][response][imsg]
 
 				ILibDuktape_EventEmitter_AddOnEx(ctx, -1, "~", ILibDuktape_HttpStream_OnReceive_bodyStreamFinalized);
 
@@ -3534,6 +3544,7 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 			if (data->DS == NULL) { return; }
 
 			duk_push_heapptr(ctx, data->DS->ParentObject);					// [httpStream]
+			duk_del_prop_string(ctx, -1, ILibDuktape_HTTPStream2IMSG);
 			duk_get_prop_string(ctx, -1, "emit");							// [httpStream][emit]
 			duk_swap_top(ctx, -2);											// [emit][this]
 			duk_push_string(ctx, "end");									// [emit]][this][end]
