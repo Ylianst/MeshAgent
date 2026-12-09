@@ -3362,11 +3362,13 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 			{
 				char *val;
 				int valLen;
+				int expectContinue;
 
 				val = ILibGetHeaderLineEx(header, "Expect", 6, &valLen);
-				if (val != NULL)
+				expectContinue = val != NULL && valLen == 12 && strncasecmp(val, "100-Continue", 12) == 0;
+				if (expectContinue || (val != NULL && !ILibDuktape_EventEmitter_HasListenersEx(ctx, -1, "checkExpectation")))
 				{
-					if (valLen == 12 && strncasecmp(val, "100-Continue", 12) == 0)
+					if (expectContinue)
 					{
 						// Is there a listener for 'checkContinue'?
 						if (ILibDuktape_EventEmitter_HasListenersEx(ctx, -1, "checkContinue"))
@@ -3412,10 +3414,22 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 							duk_pop(ctx);																														// ...
 						}																													
 					}
+					else
+					{
+						// Nobody to meet this expectation: without an answer the request and the connection would stall
+						ILibDuktape_HttpStream_ServerResponse_PUSH(ctx, data->DS->writableStream->pipedReadable, header, data->DS->ParentObject);			// [emit][this][rsp]
+						duk_push_int(ctx, 417); duk_put_prop_string(ctx, -2, "statusCode");
+						duk_push_string(ctx, "Expectation Failed"); duk_put_prop_string(ctx, -2, "statusMessage");
+						duk_get_prop_string(ctx, -1, "end");																									// [emit][this][rsp][end]
+						duk_swap_top(ctx, -2);																													// [emit][this][end][this]
+						if (duk_pcall_method(ctx, 0) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ctx, "http.httpStream.onReceive->expectationFailed(): "); }
+						duk_pop_3(ctx);																														// ...
+					}
 				}
 				else
 				{
-					duk_push_string(ctx, "request");																							// [emit][this][request]
+					// No Expect, or one that a 'checkExpectation' listener takes, as a request
+					duk_push_string(ctx, val == NULL ? "request" : "checkExpectation");															// [emit][this][request]
 					ILibDuktape_HttpStream_IncomingMessage_PUSH(ctx, header, data->DS->ParentObject);											// [emit][this][request][imsg]
 					data->bodyStream = ILibDuktape_ReadableStream_InitEx(ctx, ILibDuktape_HttpStream_IncomingMessage_PauseSink, ILibDuktape_HttpStream_IncomingMessage_ResumeSink, ILibDuktape_HttpStream_IncomingMessage_UnshiftBytes, data);
 					ILibDuktape_CreateEventWithGetter_SetEnumerable(ctx, "md5", ILibDuktape_HttpStream_md5, 1);
