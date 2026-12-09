@@ -3763,6 +3763,11 @@ duk_ret_t ILibDuktape_HttpStream_Agent_keepSocketAlive(duk_context *ctx)
 	char *remoteAddress = Duktape_GetStringPropertyValue(ctx, 0, "remoteAddress", "127.0.0.1");
 	char *remoteHost = Duktape_GetStringPropertyValue(ctx, 0, "remoteHost", remoteAddress);
 	char *key;
+	ILibDuktape_readableStream *rs = (ILibDuktape_readableStream*)Duktape_GetBufferProperty(ctx, 0, ILibDuktape_readableStream_RSPTRS);
+
+	// The server has closed this socket (a response cut short ends from within the socket's own end), so it can't take
+	// another request. Its 'close' handler opens a new connection for the requests that are waiting
+	if (rs != NULL && rs->endRelayed != 0) { return(0); }
 
 	if (duk_has_prop_string(ctx, 0, ILibDuktape_Socket2AgentKey))
 	{
