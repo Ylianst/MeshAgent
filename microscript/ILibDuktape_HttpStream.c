@@ -93,6 +93,7 @@ void ILibDuktape_RemoveObjFromTable(duk_context *ctx, duk_idx_t tableIdx, char *
 extern void ILibWebServer_Digest_ParseAuthenticationHeader(void* table, char* value, int valueLen);
 extern int *ILibWebClient_WCDO_ServerFlag(ILibWebClient_StateObject j);
 void ILibDuktape_HttpStream_ServerResponse_PUSH(duk_context *ctx, void* writeStream, ILibHTTPPacket *header, void *httpStream);
+void ILibDuktape_HttpStream_ServerResponse_EndSink_ZeroChunk_Chain(void *chain, void *user);
 
 typedef struct ILibDuktape_Http_ClientRequest_WriteData
 {
@@ -2484,8 +2485,8 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink_Chain(void *chain, void *user
 	if (duk_pcall_method(stream->ctx, 3) != 0) { ILibDuktape_Process_UncaughtExceptionEx(stream->ctx, "http.serverResponse.end(): Error writing implicit headers "); }
 	duk_pop(stream->ctx);													// ...
 
-	// Need to reset HttpStream
-	ILibDuktape_serverResponse_resetHttpStream(stream->ctx, stream->obj);
+	// Ends as when the head went out before end(), which also closes an HTTP/1.0 connection
+	ILibDuktape_HttpStream_ServerResponse_EndSink_ZeroChunk_Chain(chain, stream->WriteSink_User);
 }
 void ILibDuktape_HttpStream_ServerResponse_EndSink_ZeroChunk_Chain(void *chain, void *user)
 {
@@ -2556,8 +2557,8 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink(struct ILibDuktape_WritableSt
 			if (duk_pcall_method(stream->ctx, 3) != 0) { ILibDuktape_Process_UncaughtExceptionEx(stream->ctx, "http.serverResponse.end(): Error writing implicit headers "); }
 			duk_pop(stream->ctx);													// ...
 
-			// Need to reset HttpStream
-			ILibDuktape_serverResponse_resetHttpStream(stream->ctx, stream->obj);
+			// Ends as when the head went out before end(), which also closes an HTTP/1.0 connection
+			ILibDuktape_HttpStream_ServerResponse_EndSink_ZeroChunk_Chain(state->chain, state);
 		}
 		else
 		{
