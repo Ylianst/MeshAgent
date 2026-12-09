@@ -133,6 +133,7 @@ typedef struct ILibDuktape_HttpStream_ServerResponse_State
 	void *writeStream;
 	void *serverResponse;
 	ILibDuktape_WritableStream *nativeWriteStream;
+	int noBody;
 	int implicitHeaderHandling;
 	int chunkSupported;
 	int contentLengthSpecified;
@@ -2236,7 +2237,8 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	if ((retVal = duk_pcall_method(state->ctx, 3)) != 0) { ILibDuktape_Process_UncaughtExceptionEx(state->ctx, "http.serverResponse.writeImplicitHeaders(): Error "); }
 	duk_pop(state->ctx);													// ...
 
-	if (state->bufferLen > 0 && retVal == 0)
+	// writeHead() just set noBody if statusCode is 1xx, 204 or 304
+	if (state->bufferLen > 0 && retVal == 0 && !((ILibDuktape_HttpStream_ServerResponse_State*)((ILibDuktape_WritableStream*)state->serverResponseStream)->WriteSink_User)->noBody)
 	{
 		duk_push_external_buffer(state->ctx);														// [ext]
 		duk_push_heapptr(state->ctx, state->writeStream);											// [ext][stream]
@@ -2382,6 +2384,7 @@ ILibTransport_DoneState ILibDuktape_HttpStream_ServerResponse_WriteSink(struct I
 	{
 		// Headers were already sent, so we can just send data along
 		ILibTransport_DoneState retVal;
+		if (state->noBody) { return(ILibTransport_DoneState_COMPLETE); }	// The client reads anything after a 1xx, 204 or 304 head as the next response
 		if (state->nativeWriteStream != NULL)
 		{
 			state->nativeWriteStream->OnWriteFlushEx = ILibDuktape_HttpStream_ServerResponse_WriteSink_Flush;
@@ -2587,10 +2590,18 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 	void *headers = NULL;
 	int i;
 	int contentLengthSpecified = 0;
+	int transferEncodingSpecified = 0;
+	int hasBody = statusCode >= 200 && statusCode != 204 && statusCode != 304;
+	ILibDuktape_HttpStream_ServerResponse_State *state;
 
 	char *buffer = NULL;
 	duk_size_t bufferLen = 0, len = 0;
 	if (statusCode < 100 || statusCode > 999) { return(ILibDuktape_Error(ctx, "http.serverResponse.writeHead(): Invalid status code")); }
+
+	duk_push_this(ctx);														// [SR]
+	duk_get_prop_string(ctx, -1, ILibDuktape_SR2State);						// [SR][state]
+	state = (ILibDuktape_HttpStream_ServerResponse_State*)Duktape_GetBuffer(ctx, -1, NULL);
+	duk_pop_2(ctx);															// ...
 
 	for (i = 1; i < nargs; ++i)
 	{
@@ -2652,6 +2663,12 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 				char *key, *value;
 				duk_size_t keyLen, valueLen;
 				key = (char*)duk_get_lstring(ctx, -2, &keyLen);
+				if (keyLen == 17 && strncasecmp(key, "Transfer-Encoding", 17) == 0)
+				{
+					// HTTP/1.0: WriteSink sends the body as is and the connection close ends it
+					if (!state->chunkSupported) { duk_pop_2(ctx); continue; }
+					transferEncodingSpecified = 1;
+				}
 				if (duk_is_string(ctx, -1))
 				{
 					value = (char*)duk_get_lstring(ctx, -1, &valueLen);
@@ -2675,6 +2692,11 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 				duk_pop_2(ctx);									// [headers][enum]
 			}
 		}
+		if (hasBody && state->chunkSupported && !contentLengthSpecified && !transferEncodingSpecified)
+		{
+			// WriteSink chunks the body when no length was given
+			if (buffer == NULL) { bufferLen += 28; } else { len += sprintf_s(buffer + len, bufferLen - len, "Transfer-Encoding: chunked\r\n"); }
+		}
 		if (buffer == NULL)
 		{
 			bufferLen += 2; // End of Headers
@@ -2687,10 +2709,9 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 	}
 
 	duk_push_this(ctx);														// [SR]
-	duk_get_prop_string(ctx, -1, ILibDuktape_SR2State);						// [SR][state]
-	((ILibDuktape_HttpStream_ServerResponse_State*)Duktape_GetBuffer(ctx, -1, NULL))->implicitHeaderHandling = 0;
-	((ILibDuktape_HttpStream_ServerResponse_State*)Duktape_GetBuffer(ctx, -1, NULL))->contentLengthSpecified = contentLengthSpecified;
-	duk_pop(ctx);															// [SR]
+	state->implicitHeaderHandling = 0;
+	state->contentLengthSpecified = contentLengthSpecified || !hasBody;	// 1xx, 204 and 304: nothing to chunk, no zero chunk
+	state->noBody = !hasBody;
 
 
 	duk_push_external_buffer(ctx);											// [SR][ext]
