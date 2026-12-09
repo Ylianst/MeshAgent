@@ -2205,6 +2205,28 @@ void ILibDuktape_HttpStream_EndSink(ILibDuktape_DuplexStream *stream, void *user
 		data->endPropagated = 1;
 	}
 }
+void ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(duk_context *ctx, duk_idx_t i, char *name, duk_size_t nameLen)
+{
+	char *key;
+	duk_size_t keyLen;
+
+	// Header names are case insensitive, so the same header set in another case would go out twice
+	i = duk_normalize_index(ctx, i);
+	duk_enum(ctx, i, DUK_ENUM_OWN_PROPERTIES_ONLY);		// [enum]
+	while (duk_next(ctx, -1, 0))						// [enum][key]
+	{
+		key = (char*)duk_get_lstring(ctx, -1, &keyLen);
+		if (keyLen == nameLen && strncasecmp(key, name, keyLen) == 0 && memcmp(key, name, keyLen) != 0)
+		{
+			duk_del_prop(ctx, i);						// [enum]
+		}
+		else
+		{
+			duk_pop(ctx);								// [enum]
+		}
+	}
+	duk_pop(ctx);										// ...
+}
 void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, void *user)
 {
 	int retVal;
@@ -2220,6 +2242,7 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	duk_get_prop_string(state->ctx, -3, ILibDuktape_SR2ImplicitHeaders);	// [writeHead][this][statusCode][statusMessage][headers]
 	if (state->endBytes >= 0) // -1: Unknown, 0: No Data, >0: Content-Length
 	{
+		ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(state->ctx, -1, "Content-Length", 14);
 		duk_push_string(state->ctx, "Content-Length");						// [writeHead][this][statusCode][statusMessage][headers][name]
 		duk_push_int(state->ctx, state->endBytes);							// [writeHead][this][statusCode][statusMessage][headers][name][value]
 		duk_put_prop(state->ctx, -3);										// [writeHead][this][statusCode][statusMessage][headers]
@@ -2228,6 +2251,7 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	{
 		if (state->chunk)
 		{
+			ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(state->ctx, -1, "Transfer-Encoding", 17);
 			duk_push_string(state->ctx, "Transfer-Encoding");					// [writeHead][this][statusCode][statusMessage][headers][name]
 			duk_push_string(state->ctx, "chunked");								// [writeHead][this][statusCode][statusMessage][headers][name][value]
 			duk_put_prop(state->ctx, -3);										// [writeHead][this][statusCode][statusMessage][headers]
@@ -2478,6 +2502,7 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink_Chain(void *chain, void *user
 	duk_get_prop_string(stream->ctx, -1, "statusCode");						// [writeHead][this][statusCode]
 	duk_get_prop_string(stream->ctx, -2, "statusMessage");					// [writeHead][this][statusCode][statusMessage]
 	duk_get_prop_string(stream->ctx, -3, ILibDuktape_SR2ImplicitHeaders);	// [writeHead][this][statusCode][statusMessage][headers]
+	ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(stream->ctx, -1, "Content-Length", 14);
 	duk_push_string(stream->ctx, "Content-Length");							// [writeHead][this][statusCode][statusMessage][headers][name]
 	duk_push_int(stream->ctx, 0);											// [writeHead][this][statusCode][statusMessage][headers][name][value]
 	duk_put_prop(stream->ctx, -3);											// [writeHead][this][statusCode][statusMessage][headers]
@@ -2550,6 +2575,7 @@ void ILibDuktape_HttpStream_ServerResponse_EndSink(struct ILibDuktape_WritableSt
 			duk_get_prop_string(stream->ctx, -1, "statusCode");						// [writeHead][this][statusCode]
 			duk_get_prop_string(stream->ctx, -2, "statusMessage");					// [writeHead][this][statusCode][statusMessage]
 			duk_get_prop_string(stream->ctx, -3, ILibDuktape_SR2ImplicitHeaders);	// [writeHead][this][statusCode][statusMessage][headers]
+			ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(stream->ctx, -1, "Content-Length", 14);
 			duk_push_string(stream->ctx, "Content-Length");							// [writeHead][this][statusCode][statusMessage][headers][name]
 			duk_push_int(stream->ctx, 0);											// [writeHead][this][statusCode][statusMessage][headers][name][value]
 			duk_put_prop(stream->ctx, -3);											// [writeHead][this][statusCode][statusMessage][headers]
@@ -2705,8 +2731,12 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 }
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_setHeader(duk_context *ctx)
 {
+	duk_size_t nameLen;
+	char *name = (char*)duk_to_lstring(ctx, 0, &nameLen);
+
 	duk_push_this(ctx);													// [SR]
 	duk_get_prop_string(ctx, -1, ILibDuktape_SR2ImplicitHeaders);		// [SR][headers]
+	ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(ctx, -1, name, nameLen);
 	duk_dup(ctx, 0);													// [SR][headers][name]
 	duk_dup(ctx, 1);													// [SR][headers][name][value]
 	duk_put_prop(ctx, -3);												// [SR][headers]
@@ -2714,10 +2744,14 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_setHeader(duk_context *ctx)
 }
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_removeHeader(duk_context *ctx)
 {
+	duk_size_t nameLen;
+	char *name = (char*)duk_to_lstring(ctx, 0, &nameLen);
+
 	duk_push_this(ctx);													// [SR]
 	duk_get_prop_string(ctx, -1, ILibDuktape_SR2ImplicitHeaders);		// [SR][headers]
 	duk_dup(ctx, 0);													// [SR][headers][name]
 	duk_del_prop(ctx, -2);												// [SR][headers]
+	ILibDuktape_HttpStream_ServerResponse_RemoveOtherCases(ctx, -1, name, nameLen);
 	return(0);
 }
 duk_ret_t ILibDuktape_HttpStream_ServerResponse_Digest_SendUnauthorized(duk_context *ctx)
