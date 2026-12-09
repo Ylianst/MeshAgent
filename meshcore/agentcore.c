@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "agentcore.h"
 #include "meshdefines.h"
+#include "KVM/kvm_keyinfo.h"
 #include "meshinfo.h"
 #include "microscript/ILibDuktape_Commit.h"
 #include "microscript/ILibDuktape_Polyfills.h"
@@ -141,6 +142,7 @@ typedef struct RemoteDesktop_Ptrs
 #endif
 #endif
 	ILibDuktape_DuplexStream *stream;
+	kvm_keyinfo keyInfo;
 }RemoteDesktop_Ptrs;
 
 
@@ -855,6 +857,7 @@ void ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink_Chain(void *chain, void *
 
 	RemoteDesktop_KVM_WriteState *state = (RemoteDesktop_KVM_WriteState*)ILibMemory_Extra(user);
 
+	kvm_keyinfo_note(&(state->ptrs->keyInfo), (char*)user, (int)state->bufferLen);
 	ILibDuktape_DuplexStream_WriteData(state->ptrs->stream, (char*)user, state->bufferLen);
 	ILibMemory_Free(user);
 }
@@ -910,6 +913,7 @@ ILibTransport_DoneState ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink(char *
 
 	if (ptrs->stream != NULL)
 	{
+		kvm_keyinfo_note(&(ptrs->keyInfo), buffer, bufferLen);
 		if (ILibDuktape_DuplexStream_WriteData(ptrs->stream, buffer, bufferLen) != ILibTransport_DoneState_ERROR)
 		{
 			return ILibTransport_DoneState_COMPLETE;		// Always returning complete, because we'll let the stream object handle flow control
@@ -1083,15 +1087,21 @@ duk_ret_t ILibDuktape_MeshAgent_RemoteDesktop_Finalizer(duk_context *ctx)
 	}
 	return 0;
 }
+static void ILibDuktape_MeshAgent_RemoteDesktop_KeyInfo_Write(char *buffer, int bufferLen, void *user)
+{
+	ILibDuktape_DuplexStream_WriteData((ILibDuktape_DuplexStream*)user, buffer, bufferLen);
+}
 void ILibDuktape_MeshAgent_RemoteDesktop_PipeHook(ILibDuktape_readableStream *stream, void *wstream, void *user)
 {
 #ifdef _LINKVM
-#ifdef WIN32
 	ILibDuktape_DuplexStream *ds = (ILibDuktape_DuplexStream*)user;
+#ifdef WIN32
 	kvm_relay_reset(ILibDuktape_MeshAgent_RemoteDesktop_KVM_WriteSink, ds->user);
 #else
 	kvm_relay_reset();
 #endif
+	// A viewer that joins a running session gets the key state and key abilities the KVM sent before it joined
+	if (ds->user != NULL) { kvm_keyinfo_replay(&(((RemoteDesktop_Ptrs*)ds->user)->keyInfo), ILibDuktape_MeshAgent_RemoteDesktop_KeyInfo_Write, ds); }
 #else
 	UNREFERENCED_PARAMETER(stream);
 	UNREFERENCED_PARAMETER(user);

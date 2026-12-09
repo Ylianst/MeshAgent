@@ -28,6 +28,7 @@ typedef enum RemoteManagementCommands
 	MNG_KVM_NOP = 0,
 	MNG_KVM_KEY = 1,
 	MNG_KVM_KEY_UNICODE = 85,
+	MNG_KVM_KEY_CAPS = 86,
 	MNG_KVM_MOUSE = 2,
 	MNG_KVM_MOUSE_CURSOR = 88,
 	MNG_KVM_MOUSE_MOVE = 89,
@@ -67,6 +68,10 @@ typedef enum RemoteManagementCommands
 	MNG_ERROR = 65,
 	MNG_ENCAPSULATE_AGENT_COMMAND = 70
 }RemoteManagementCommands;
+
+// Bits of the 16-bit mask an agent sends with MNG_KVM_KEY_CAPS
+#define KVM_KEY_CAPS_RIGHT_MODIFIERS	0x0001		// The right-hand modifier codes 161 and 165 are known
+#define KVM_KEY_CAPS_HELD_MODIFIERS		0x0002		// The modifiers held for the viewer are set on every key posted, so the viewer can send Cmd shortcuts
 
 
 #endif
