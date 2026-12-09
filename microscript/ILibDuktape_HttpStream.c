@@ -3385,6 +3385,14 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 							ILibDuktape_HttpStream_ServerResponse_PUSH(ctx, data->DS->writableStream->pipedReadable, header, data->DS->ParentObject);				// [emit][this][checkContinue][imsg][rsp]
 							if (duk_pcall_method(ctx, 3) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ctx, "http.httpStream.onReceive->checkContinue(): "); }	// [rsp][hadListener]
 							duk_pop(ctx);																															// ...
+
+							// Body bytes the client sent along with the head, without waiting for the 100 Continue
+							if (bodyBuffer != NULL && endPointer > 0)
+							{
+								MD5_Update(&(data->entityHashCtx), bodyBuffer + *beginPointer, endPointer);
+								ILibDuktape_readableStream_WriteData(data->bodyStream, bodyBuffer + *beginPointer, endPointer);
+								*beginPointer += endPointer;
+							}
 						}
 						else
 						{
@@ -3410,6 +3418,14 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 							ILibDuktape_HttpStream_ServerResponse_PUSH(ctx, data->DS->writableStream->pipedReadable, header, data->DS->ParentObject);			// [emit][this][request][imsg][rsp]
 							if (duk_pcall_method(ctx, 3) != 0) { ILibDuktape_Process_UncaughtExceptionEx(ctx, "http.httpStream.onReceive->request(): "); }
 							duk_pop(ctx);																														// ...
+
+							// Body bytes the client sent along with the head, without waiting for the 100 Continue
+							if (bodyBuffer != NULL && endPointer > 0)
+							{
+								MD5_Update(&(data->entityHashCtx), bodyBuffer + *beginPointer, endPointer);
+								ILibDuktape_readableStream_WriteData(data->bodyStream, bodyBuffer + *beginPointer, endPointer);
+								*beginPointer += endPointer;
+							}
 						}																													
 					}
 				}
