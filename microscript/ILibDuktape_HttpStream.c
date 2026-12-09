@@ -121,6 +121,7 @@ typedef struct ILibDuktape_HttpStream_Data
 	int ConnectMethod;
 	int endPropagated;
 	int maxHeaderSize;
+	int bodyPending;			// Server: 1 while a request body is arriving, 2 once that request was answered
 
 	char entityHash[MD5_DIGEST_LENGTH];
 	MD5_CTX entityHashCtx;
@@ -215,7 +216,16 @@ void ILibDuktape_serverResponse_resetHttpStream(duk_context *ctx, void *serverRe
 	duk_get_prop_string(ctx, -1, ILibDuktape_HTTPStream2Data);				// [serverResponse][httpStream][data]
 	ILibDuktape_HttpStream_Data *data = (ILibDuktape_HttpStream_Data*)Duktape_GetBuffer(ctx, -1, NULL);
 
-	ILibWebClient_FinishedResponse_Server(data->WCDO);
+	if (data->bodyPending == 1)
+	{
+		// Answered before its body arrived: reset now, the rest of the body would be parsed as the next request,
+		// so OnReceive() drops it first and resets the parser once it is in
+		data->bodyPending = 2;
+	}
+	else
+	{
+		ILibWebClient_FinishedResponse_Server(data->WCDO);
+	}
 	if (data->bodyStream != NULL)
 	{
 		ILibDuktape_readableStream_WriteEnd(data->bodyStream);
@@ -3269,8 +3279,19 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 		if (recvStatus == ILibWebClient_ReceiveStatus_Complete) 
 		{ 
 			MD5_Final((unsigned char*)data->entityHash, &(data->entityHashCtx));
+			data->bodyPending = 0;
 			ILibDuktape_readableStream_WriteEnd(data->bodyStream); 
 			if (ILibMemory_CanaryOK(data)) { data->bodyStream = NULL; }
+		}
+		return;
+	}
+	if (data->bodyPending == 2)
+	{
+		*beginPointer = endPointer;
+		if (recvStatus == ILibWebClient_ReceiveStatus_Complete)
+		{
+			data->bodyPending = 0;
+			ILibWebClient_FinishedResponse_Server(data->WCDO);
 		}
 		return;
 	}
@@ -3292,6 +3313,7 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 	if (header->Directive != NULL)
 	{
 		// We are a server
+		data->bodyPending = recvStatus == ILibWebClient_ReceiveStatus_Complete ? 0 : 1;
 		
 		if (header->DirectiveLength == 7 && strncasecmp(header->Directive, "CONNECT", 7) == 0)
 		{
