@@ -3212,9 +3212,11 @@ void ILibDuktape_HttpStream_ForceDisconnect(duk_context *ctx, void ** args, int 
 duk_ret_t ILibDuktape_HttpStream_OnReceive_bodyStreamFinalized(duk_context *ctx)
 {
 	ILibDuktape_HttpStream_Data *data = (ILibDuktape_HttpStream_Data*)Duktape_GetPointerProperty(ctx, 0, ILibDuktape_IMSG2Ptr);
-	if (data != NULL) 
+
+	// Only for the message still being received: one collected later must not end the next message on this connection
+	if (data != NULL && data->bodyStream != NULL && data->bodyStream == (ILibDuktape_readableStream*)Duktape_GetBufferProperty(ctx, 0, ILibDuktape_readableStream_RSPTRS))
 	{ 
-		if ((data->endPropagated == 0) && (data->bodyStream != NULL)) { ILibDuktape_readableStream_WriteEnd(data->bodyStream); }
+		if (data->endPropagated == 0) { ILibDuktape_readableStream_WriteEnd(data->bodyStream); }
 		data->endPropagated = 1;
 		data->bodyStream = NULL; 
 	}
@@ -3288,6 +3290,7 @@ void ILibDuktape_HttpStream_OnReceive(ILibWebClient_StateObject WebStateObject, 
 	}
 
 	MD5_Init(&(data->entityHashCtx)); // Initialize an MD5 Hash for the Entity Body
+	data->endPropagated = 0;
 
 	if (header->Directive != NULL)
 	{
