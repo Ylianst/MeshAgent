@@ -133,6 +133,7 @@ typedef struct ILibDuktape_HttpStream_ServerResponse_State
 	void *writeStream;
 	void *serverResponse;
 	ILibDuktape_WritableStream *nativeWriteStream;
+	int noBody;
 	int implicitHeaderHandling;
 	int chunkSupported;
 	int contentLengthSpecified;
@@ -2236,7 +2237,8 @@ void ILibDuktape_HttpStream_ServerResponse_WriteImplicitHeaders(void *chain, voi
 	if ((retVal = duk_pcall_method(state->ctx, 3)) != 0) { ILibDuktape_Process_UncaughtExceptionEx(state->ctx, "http.serverResponse.writeImplicitHeaders(): Error "); }
 	duk_pop(state->ctx);													// ...
 
-	if (state->bufferLen > 0 && retVal == 0)
+	// writeHead() just set noBody if statusCode is 1xx, 204 or 304
+	if (state->bufferLen > 0 && retVal == 0 && !((ILibDuktape_HttpStream_ServerResponse_State*)((ILibDuktape_WritableStream*)state->serverResponseStream)->WriteSink_User)->noBody)
 	{
 		duk_push_external_buffer(state->ctx);														// [ext]
 		duk_push_heapptr(state->ctx, state->writeStream);											// [ext][stream]
@@ -2382,6 +2384,7 @@ ILibTransport_DoneState ILibDuktape_HttpStream_ServerResponse_WriteSink(struct I
 	{
 		// Headers were already sent, so we can just send data along
 		ILibTransport_DoneState retVal;
+		if (state->noBody) { return(ILibTransport_DoneState_COMPLETE); }	// The client reads anything after a 1xx, 204 or 304 head as the next response
 		if (state->nativeWriteStream != NULL)
 		{
 			state->nativeWriteStream->OnWriteFlushEx = ILibDuktape_HttpStream_ServerResponse_WriteSink_Flush;
@@ -2708,6 +2711,7 @@ duk_ret_t ILibDuktape_HttpStream_ServerResponse_writeHead(duk_context *ctx)
 	duk_push_this(ctx);														// [SR]
 	state->implicitHeaderHandling = 0;
 	state->contentLengthSpecified = contentLengthSpecified || !hasBody;	// 1xx, 204 and 304: nothing to chunk, no zero chunk
+	state->noBody = !hasBody;
 
 
 	duk_push_external_buffer(ctx);											// [SR][ext]
