@@ -802,6 +802,7 @@ void ILibDuktape_readableStream_unpipe_later(duk_context *ctx, void ** args, int
 					{
 						data->nextWriteable = w->next;
 					}
+					if (w->next != NULL) { w->next->previous = w->previous; }
 					duk_push_heapptr(ctx, data->pipeArray);								// [array]
 					arrayLen = duk_get_length(ctx, -1);									   
 					for (i = 0; i < (int)arrayLen; ++i)									   
