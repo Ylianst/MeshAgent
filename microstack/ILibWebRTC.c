@@ -2095,7 +2095,9 @@ int ILibStun_ProcessStunPacket(void *j, char* buffer, int bufferLength, struct s
 		{
 			int i = 0;
 			EncodedSlot = ILibStun_CharToSlot(username[0]);
-			if (EncodedSlot < ILibSTUN_MaxSlots && obj->IceStates[EncodedSlot] != NULL)
+
+			// The integrity key stays valid for every offer that used this slot, so the username must be the one of the current offer
+			if (EncodedSlot < ILibSTUN_MaxSlots && obj->IceStates[EncodedSlot] != NULL && memcmp(username, obj->IceStates[EncodedSlot]->userAndKey + 1, 8) == 0)
 			{
 				//
 				// This will be true, if we are CONTROLLED
@@ -6026,6 +6028,21 @@ void ILibStun_OnUDP(ILibAsyncUDPSocket_SocketModule socketModule, char* buffer, 
 									existingSession = obj->IceStates[i]->dtlsSession;
 									break;
 								}
+							}
+						}
+						if (existingSession >= 0) { break; }
+
+						// The peer can send from an address that is not in its offer, so also accept one that sent us an authenticated ICE request
+						for (cx = 0; cx < STUN_NUM_ADDR; ++cx)
+						{
+							if (obj->IceStates[i]->ReceivedAddr[cx].sin6_family == remoteInterface->sin6_family && memcmp(&(obj->IceStates[i]->ReceivedAddr[cx]), remoteInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family)) == 0)
+							{
+								ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "DTLS Session: %d switching to an address that is not in the offer, from: %s:%u", obj->IceStates[i]->dtlsSession, ILibRemoteLogging_ConvertAddress((struct sockaddr*)(obj->dTlsSessions[obj->IceStates[i]->dtlsSession]->remoteInterface)), ntohs(obj->dTlsSessions[obj->IceStates[i]->dtlsSession]->remoteInterface->sin6_port));
+								ILibRemoteLogging_printf(ILibChainGetLogger(obj->ChainLink.ParentChain), ILibRemoteLogging_Modules_WebRTC_DTLS, ILibRemoteLogging_Flags_VerbosityLevel_1, "...TO: %s:%u", ILibRemoteLogging_ConvertAddress((struct sockaddr*)remoteInterface), ntohs(remoteInterface->sin6_port));
+
+								memcpy_s(obj->dTlsSessions[obj->IceStates[i]->dtlsSession]->remoteInterface, sizeof(struct sockaddr_in6), remoteInterface, INET_SOCKADDR_LENGTH(remoteInterface->sin6_family));
+								existingSession = obj->IceStates[i]->dtlsSession;
+								break;
 							}
 						}
 						if (existingSession >= 0) { break; }
