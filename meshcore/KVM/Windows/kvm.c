@@ -742,6 +742,18 @@ int kvm_relay_feeddata(char *buf, int len, ILibKVM_WriteHandler writeHandler, vo
 {
 	if (gChildProcess != NULL)
 	{
+		if (len >= 4 && ntohs(((unsigned short *)buf)[0]) == MNG_CTRLALTDEL && ntohs(((unsigned short *)buf)[1]) == 4)
+		{
+			DWORD consoleSessionId = WTSGetActiveConsoleSessionId();
+			int targetIsConsole = (gProcessTSID < 0) || (consoleSessionId != 0xFFFFFFFF && (DWORD)gProcessTSID == consoleSessionId);
+
+			if (targetIsConsole)
+			{
+				HANDLE ht = CreateThread(NULL, 0, kvm_ctrlaltdel, 0, 0, 0);
+				if (ht != NULL) CloseHandle(ht);
+				return len;
+			}
+		}
 		ILibProcessPipe_Process_WriteStdIn(gChildProcess, buf, len, ILibTransport_MemoryOwnership_USER);
 		ILibRemoteLogging_printf(ILibChainGetLogger(gILibChain), ILibRemoteLogging_Modules_Microstack_Generic, ILibRemoteLogging_Flags_VerbosityLevel_2, "KVM [Master]: Write Input [Type = %u]", ntohs(((unsigned short *)buf)[0]));
 		return len;
