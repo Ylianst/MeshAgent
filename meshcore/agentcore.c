@@ -121,7 +121,6 @@ int ILibDuktape_HECI_Debug = 0;
 #endif
 
 extern int ILibDuktape_ModSearch_ShowNames;
-char* MeshAgentHost_BatteryInfo_STRINGS[] = { "UNKNOWN", "HIGH_CHARGE", "LOW_CHARGE", "NO_BATTERY", "CRITICAL_CHARGE", "", "", "", "CHARGING" };
 JS_ENGINE_CONTEXT MeshAgent_JavaCore_ContextGuid = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
 extern int ILibInflate(char *buffer, size_t bufferLen, char *decompressed, size_t *decompressedLen, uint32_t crc);
 #define Agent2PingData(ptr) ((void*)((char*)(ptr)+1))
@@ -181,6 +180,7 @@ typedef struct MeshCommand_BinaryPacket_AuthVerify
 }MeshCommand_BinaryPacket_AuthVerify;
 typedef enum MeshCommand_AuthInfo_PlatformType
 {
+	MeshCommand_AuthInfo_PlatformType_UNKNOWN	    = 0, // The server takes the type from the core's report
 	MeshCommand_AuthInfo_PlatformType_DESKTOP	    = 1,
 	MeshCommand_AuthInfo_PlatformType_LAPTOP	    = 2,
 	MeshCommand_AuthInfo_PlatformType_MOBILE	    = 3,
@@ -2792,7 +2792,7 @@ void MeshServer_SendAgentInfo(MeshAgentHostContainer* agent, ILibWebClient_State
 	info->infoVersion = htonl(1);
 	info->agentId = htonl(MESH_AGENTID);
 	info->agentVersion = htonl(agent->version);
-	info->platformType = htonl(((agent->batteryState != MeshAgentHost_BatteryInfo_NONE) && (agent->batteryState != MeshAgentHost_BatteryInfo_UNKNOWN)) ? MeshCommand_AuthInfo_PlatformType_LAPTOP : MeshCommand_AuthInfo_PlatformType_DESKTOP);
+	info->platformType = htonl(MeshCommand_AuthInfo_PlatformType_UNKNOWN);
 	memcpy_s(info->MeshID, sizeof(info->MeshID), agent->meshId, sizeof(agent->meshId));
 	info->capabilities = htonl(agent->capabilities);
 	
@@ -2811,31 +2811,6 @@ void MeshServer_SendAgentInfo(MeshAgentHostContainer* agent, ILibWebClient_State
 			MeshServer_SendJSON(agent, WebStateObject, ILibScratchPad, jsonlen);
 		}
 	}
-
-	if (agent->meshCoreCtx != NULL)
-	{
-		if (duk_peval_string(agent->meshCoreCtx, "require('identifiers').isVM();") == 0)
-		{
-			if (duk_get_boolean(agent->meshCoreCtx, -1))
-			{
-				info->platformType = htonl(MeshCommand_AuthInfo_PlatformType_VIRTUAL);
-			}
-		}
-		duk_pop(agent->meshCoreCtx);
-		if (info->platformType != htonl(MeshCommand_AuthInfo_PlatformType_VIRTUAL))
-		{
-			if (duk_peval_string(agent->meshCoreCtx, "require('identifiers').isBatteryPowered();") == 0)
-			{
-				if (duk_get_boolean(agent->meshCoreCtx, -1))
-				{
-					info->platformType = htonl(MeshCommand_AuthInfo_PlatformType_LAPTOP);
-				}
-			}
-			duk_pop(agent->meshCoreCtx);
-		}
-	}
-
-
 
 	// Send mesh agent information to the server
 	ILibWebClient_WebSocket_Send(WebStateObject, ILibWebClient_WebSocket_DataType_BINARY, (char*)info, sizeof(MeshCommand_BinaryPacket_AuthInfo) + hostnamelen, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete);
@@ -4760,8 +4735,6 @@ MeshAgentHostContainer* MeshAgent_Create(MeshCommand_AuthInfo_CapabilitiesMask c
 
 	MeshAgentHostContainer* retVal = (MeshAgentHostContainer*)ILibMemory_Allocate(sizeof(MeshAgentHostContainer), 0, NULL, NULL);
 #ifdef WIN32
-	SYSTEM_POWER_STATUS stats;
-
 	// This is only supported on Windows 8.1 / Windows Server 2012 R2 and above
 	if ((retVal->shCore = (void*)LoadLibraryExA((LPCSTR)"Shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)) != NULL)
 	{
@@ -4810,22 +4783,6 @@ MeshAgentHostContainer* MeshAgent_Create(MeshCommand_AuthInfo_CapabilitiesMask c
 	}
 #else
 	gethostname(retVal->hostname, (int)sizeof(retVal->hostname));
-#endif
-
-#ifdef WIN32
-	GetSystemPowerStatus(&stats);
-	switch (stats.BatteryFlag)
-	{
-		case 128:
-			retVal->batteryState = MeshAgentHost_BatteryInfo_NONE;
-			break;
-		case 255:
-			retVal->batteryState = MeshAgentHost_BatteryInfo_UNKNOWN;
-			break;
-		default:
-			retVal->batteryState = (MeshAgentHost_BatteryInfo)stats.BatteryFlag;
-			break;
-	}
 #endif
 
 	((void**)ILibMemory_GetExtraMemory(retVal->chain, ILibMemory_CHAIN_CONTAINERSIZE))[2] = retVal;
