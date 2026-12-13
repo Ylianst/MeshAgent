@@ -151,18 +151,6 @@ typedef struct MeshAgent_Commands_SCRIPT_ExecuteString
 }MeshAgent_Commands_SCRIPT_ExecuteString;
 #pragma pack(pop)
 
-typedef enum MeshAgentHost_BatteryInfo
-{
-	MeshAgentHost_BatteryInfo_HIGH			= 1,
-	MeshAgentHost_BatteryInfo_LOW			= 2,
-	MeshAgentHost_BatteryInfo_CRITICAL		= 4,
-	MeshAgentHost_BatteryInfo_CHARGING		= 8,
-	MeshAgentHost_BatteryInfo_NONE			= 3,
-	MeshAgentHost_BatteryInfo_UNKNOWN		= 0,
-}MeshAgentHost_BatteryInfo;
-
-extern char* MeshAgentHost_BatteryInfo_STRINGS[];
-
 #ifdef WIN32
 typedef HRESULT (__stdcall *DpiAwarenessFunc)(PROCESS_DPI_AWARENESS);
 typedef int (WSAAPI *GetHostNameWFunc)(PWSTR name, int namelen);
@@ -212,7 +200,6 @@ typedef struct MeshAgentHostContainer
 	int serverIndex;
 	int triedNoProxy_Index;
 	int retryTime;
-	MeshAgentHost_BatteryInfo batteryState;
 	char meshId[UTIL_SHA384_HASHSIZE];
 	int performSelfUpdate;
 	int disableUpdate;
