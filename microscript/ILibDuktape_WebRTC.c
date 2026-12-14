@@ -432,6 +432,40 @@ duk_ret_t ILibDuktape_WebRTC_setOffer(duk_context *ctx)
 	}
 	return 1;
 }
+#define ILibDuktape_WebRTC_MaxStunServers 8
+#define ILibDuktape_WebRTC_StunServersSet "\xFF_WebRTC_StunServersSet"
+
+// setStunServers(['host:port', ...]): STUN servers for this connection. Call once, before setOffer().
+// setOffer() then still answers at once with the host candidates; each public address found later
+// is emitted as a 'candidate' event, for the caller to pass to the other peer.
+duk_ret_t ILibDuktape_WebRTC_setStunServers(duk_context *ctx)
+{
+	ILibWrapper_WebRTC_Connection connection = ILibDuktape_WebRTC_Native_GetConnection(ctx);
+	char *servers[ILibDuktape_WebRTC_MaxStunServers];
+	int count = 0;
+	duk_uarridx_t i, len;
+
+	if (!duk_is_array(ctx, 0)) { return(ILibDuktape_Error(ctx, "webrtc.connection.setStunServers(): Expected an array of 'host:port' strings")); }
+
+	duk_push_this(ctx);																// [this]
+	if (duk_has_prop_string(ctx, -1, ILibDuktape_WebRTC_StunServersSet)) { return(ILibDuktape_Error(ctx, "webrtc.connection.setStunServers(): Already set")); }
+
+	len = (duk_uarridx_t)duk_get_length(ctx, 0);
+	for (i = 0; i < len && count < ILibDuktape_WebRTC_MaxStunServers; ++i)
+	{
+		duk_get_prop_index(ctx, 0, i);												// [this][server]
+		if (duk_is_string(ctx, -1)) { servers[count++] = (char*)duk_get_string(ctx, -1); }
+		duk_pop(ctx);																// [this]
+	}
+	if (count > 0)
+	{
+		// The strings stay reachable from argument 0 until SetStunServers copies them.
+		ILibWrapper_WebRTC_Connection_SetStunServers(connection, servers, count);
+		duk_push_true(ctx);
+		duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_StunServersSet);
+	}
+	return 0;
+}
 void ILibDuktape_WebRTC_DataChannel_OnAck(struct ILibWrapper_WebRTC_DataChannel* dataChannel)
 {
 	ILibDuktape_WebRTC_DataChannel *ptrs = (ILibDuktape_WebRTC_DataChannel*)dataChannel->userData;
@@ -590,6 +624,7 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 
 	ILibDuktape_CreateInstanceMethod(ctx, "generateOffer", ILibDuktape_WebRTC_generateOffer, DUK_VARARGS);
 	ILibDuktape_CreateInstanceMethod(ctx, "setOffer", ILibDuktape_WebRTC_setOffer, DUK_VARARGS);
+	ILibDuktape_CreateInstanceMethod(ctx, "setStunServers", ILibDuktape_WebRTC_setStunServers, 1);
 	ILibDuktape_CreateInstanceMethod(ctx, "createDataChannel", ILibDuktape_WebRTC_createDataChannel, DUK_VARARGS);
 	ILibDuktape_CreateInstanceMethod(ctx, "closeDataChannels", ILibDuktape_WebRTC_closeDataChannels, 0);
 	ILibDuktape_CreateInstanceMethod(ctx, "addRemoteCandidate", ILibDuktape_WebRTC_addRemoteCandidate, 1);
