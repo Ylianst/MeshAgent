@@ -73,7 +73,7 @@ function prepareFolders(folderPath)
 function parseServiceStatus(token)
 {
     var j = {};
-    var serviceType = token.Deref(0, 4).IntVal;
+    var serviceType = token.Deref(0, 4).toBuffer().readUInt32LE();
     j.isFileSystemDriver = ((serviceType & 0x00000002) == 0x00000002);
     j.isKernelDriver = ((serviceType & 0x00000001) == 0x00000001);
     j.isSharedProcess = ((serviceType & 0x00000020) == 0x00000020);
