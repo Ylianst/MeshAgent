@@ -626,10 +626,7 @@ function monitorinfo()
             // xinit and shell wrappers repeat the server's -auth on their own command line; only the server itself counts
             child.stdin.write('        xl=split($3,xp,"/"); if(xp[xl]!~/^X/) { next; }');
             child.stdin.write('        display="";');
-            child.stdin.write('        if($4~/^:/)');
-            child.stdin.write('        {');
-            child.stdin.write('           display=$4;');
-            child.stdin.write('        }');
+            child.stdin.write('        for(di=4;di<=NF;di++) { if($di~/^:[0-9]+$/) { display=$di; break; } };');
             child.stdin.write('        match($0, /-auth .+/);');
             child.stdin.write('       split(substr($0,RSTART+6,RLENGTH-6), _authtok, " ");');
             child.stdin.write('        _auth = _authtok[1];');
@@ -927,7 +924,12 @@ function monitorinfo()
         {
             var mi = require('monitor-info');
             var ret = mi.getXInfo(uid);
-            if (uid == 0 && (ret == null || !ret.display))
+            if (uid == 0 && (
+                ret == null ||
+                !ret.display ||
+                !ret.xauthority ||
+                !require('fs').existsSync(ret.xauthority)
+            ))
             {
                 try
                 {

@@ -518,7 +518,7 @@ function UserSessions()
                                 // getent passwd leaves out a GDM greeter's dynamic user once it is released, and
                                 // directory users when the NSS backend does not enumerate (sssd's default)
                                 if (pwd[tst] == null) { continue; }
-                                if (pwd[tst].desc.toLowerCase().indexOf('display manager') >= 0 || pwd[tst].user == 'gdm' || pwd[tst].user == 'lightdm' || pwd[tst].user == 'sddm' || pwd[tst].user == '_ldm')
+                                if (pwd[tst].desc.toLowerCase().indexOf('display manager') >= 0 || pwd[tst].user == 'gdm' || pwd[tst].user == 'lightdm' || pwd[tst].user == 'sddm' || pwd[tst].user == '_ldm' || pwd[tst].user == 'fly-dm')
                                 {
                                     if (parseInt(tst) < min)
                                     {
