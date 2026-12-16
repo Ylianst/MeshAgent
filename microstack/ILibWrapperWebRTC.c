@@ -534,6 +534,7 @@ void ILibWrapper_WebRTC_Connection_DestroyConnection(ILibWrapper_WebRTC_Connecti
 	if(ILibIsChainBeingDestroyed(obj->mFactory->ChainLink.ParentChain)==0)
 	{
 		ILibSparseArray_Remove(obj->mFactory->Connections, obj->id);
+		ILibStunClient_CancelStun(obj->mFactory->mStunModule, obj);
 
 		// Chain is not being destroyed, so we can disconnect DTLS		
 		if(obj->dtlsSession!=NULL)
