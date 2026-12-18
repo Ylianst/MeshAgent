@@ -56,6 +56,7 @@ limitations under the License.
 #include <drm_fourcc.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include <nouveau_drm.h>
 
 #include <wayland-client.h>
 
@@ -71,7 +72,8 @@ limitations under the License.
 	_(drmModeGetFB2) _(drmModeFreeFB2) \
 	_(drmIoctl) _(drmPrimeHandleToFD) _(drmDropMaster) _(drmGetRenderDeviceNameFromFd) \
 	_(drmModeObjectGetProperties) _(drmModeFreeObjectProperties) \
-	_(drmModeGetProperty) _(drmModeFreeProperty) _(drmSetClientCap)
+	_(drmModeGetProperty) _(drmModeFreeProperty) _(drmSetClientCap) \
+	_(drmGetVersion) _(drmFreeVersion)
 
 #define KVM_DRM_DECL_PTR(s) static __typeof__(s) *p_##s = NULL;
 KVM_DRM_LIBDRM_SYMBOLS(KVM_DRM_DECL_PTR)
@@ -119,6 +121,8 @@ static int kvm_drm_load_libdrm(void)
 #define drmModeGetProperty p_drmModeGetProperty
 #define drmModeFreeProperty p_drmModeFreeProperty
 #define drmSetClientCap p_drmSetClientCap
+#define drmGetVersion p_drmGetVersion
+#define drmFreeVersion p_drmFreeVersion
 
 // Old sysroots may predate these in drm.h/drm_mode.h; the values are kernel ABI.
 #ifndef DRM_CLIENT_CAP_UNIVERSAL_PLANES
@@ -136,6 +140,10 @@ static int kvm_drm_load_libdrm(void)
 #endif
 #ifndef DRM_PLANE_TYPE_PRIMARY
 #define DRM_PLANE_TYPE_PRIMARY 1
+#endif
+// libdrm's copy of nouveau_drm.h has the command index but not the ioctl number.
+#ifndef DRM_IOCTL_NOUVEAU_GEM_INFO
+#define DRM_IOCTL_NOUVEAU_GEM_INFO DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_INFO, struct drm_nouveau_gem_info)
 #endif
 
 // Lets linux_kvm_drm_egl.c reach libdrm through the single dlopen here.
@@ -294,11 +302,42 @@ extern void kvm_send_display_list();
 extern int kvm_server_inputdata(char *block, int blocklen);
 extern void kvm_server_sighandler(int signum, siginfo_t *info, void *context);
 
-// Viewer input read off master2slave but not yet parsed. Parsing only happens between outbound
-// packets (kvm_drm_process_pending_input): input handlers reply via kvm_send_* onto the same pipe,
+// Viewer input read off master2slave but not yet parsed. Anything that may reply only runs between
+// outbound packets (kvm_drm_process_pending_input): those handlers use kvm_send_* onto the same pipe,
 // which would interleave into a half-written tile if run from inside kvm_drm_write_all.
 static char g_drmInputBuf[262144];
 static int g_drmInputLen = 0;
+static int g_drmInputParsing = 0;
+
+// Runs the key and mouse messages at the head of the input buffer while a packet is stalled half
+// written: a full-screen change goes out as one large packet, and on a slow link waiting for it
+// would hold every key and click for seconds. These handlers only write to uinput, never to the
+// pipe. Stops at the first message that may reply (a lock key release reports the lock state,
+// display and refresh requests) so input stays in order; the main loop parses the rest.
+static void kvm_drm_inject_stalled_input(void)
+{
+	int consumed = 0;
+
+	if (g_drmInputParsing) { return; }
+	while (g_drmInputLen - consumed >= 4)
+	{
+		char *msg = g_drmInputBuf + consumed;
+		unsigned short type = ntohs(ILibUnaligned_Read16(msg));
+		unsigned short size = ntohs(ILibUnaligned_Read16(msg + 2));
+
+		if (size < 4 || size > g_drmInputLen - consumed) { break; }
+		if (type != MNG_KVM_KEY && type != MNG_KVM_KEY_UNICODE && type != MNG_KVM_MOUSE) { break; }
+		if (type == MNG_KVM_KEY && size == 6 && msg[4] != 0 && msg[4] != 4 &&
+			((unsigned char)msg[5] == 0x14 || (unsigned char)msg[5] == 0x90 || (unsigned char)msg[5] == 0x91)) { break; }
+		kvm_server_inputdata(msg, g_drmInputLen - consumed);
+		consumed += size;
+	}
+	if (consumed > 0)
+	{
+		memmove(g_drmInputBuf, g_drmInputBuf + consumed, (size_t)(g_drmInputLen - consumed));
+		g_drmInputLen -= consumed;
+	}
+}
 
 // Write one whole packet to the (non-blocking) slave->master pipe, draining viewer input while
 // stalled. Under tunnel backpressure the master deliberately stops reading this pipe; a plain
@@ -349,6 +388,7 @@ static int kvm_drm_write_all(int fd, const char *buffer, size_t len)
 			if (rd > 0)
 			{
 				g_drmInputLen += (int)rd;
+				kvm_drm_inject_stalled_input();
 			}
 			else if (rd == 0)
 			{
@@ -394,10 +434,13 @@ static void kvm_drm_process_pending_input(void)
 	int consumed = 0;
 	int msgLen = 0;
 
+	// A handler's reply can stall and drain more input; that must not be injected from under this loop's offsets.
+	g_drmInputParsing = 1;
 	while ((msgLen = kvm_server_inputdata(g_drmInputBuf + consumed, g_drmInputLen - consumed)) != 0)
 	{
 		consumed += msgLen;
 	}
+	g_drmInputParsing = 0;
 	if (consumed > 0)
 	{
 		if (consumed < g_drmInputLen)
@@ -560,6 +603,7 @@ typedef struct kvm_drm_device
 {
 	int fd;
 	char path[64];
+	bool nouveau;
 	kvm_drm_egl_context eglCtx;
 	kvm_drm_frame_map map;
 } kvm_drm_device;
@@ -1065,6 +1109,12 @@ static bool kvm_drm_try_device(const char *path, kvm_drm_device *devices, int ma
 	for (k = 0; k < collected; ++k) { outputs[base + k].device_index = *device_count; }
 	memset(&devices[*device_count], 0, sizeof(devices[*device_count]));
 	devices[*device_count].fd = fd;
+	drmVersionPtr version = drmGetVersion(fd);
+	if (version != NULL)
+	{
+		devices[*device_count].nouveau = version->name != NULL && strcmp(version->name, "nouveau") == 0;
+		drmFreeVersion(version);
+	}
 	devices[*device_count].map.dma_fd = -1;
 	devices[*device_count].map.drm_fd = -1;
 	snprintf(devices[*device_count].path, sizeof(devices[*device_count].path), "%s", path);
@@ -1341,6 +1391,24 @@ static bool kvm_drm_get_scanout_frame(int fd, uint32_t crtc_id, int crtc_index, 
 	out->rotation = kvm_drm_get_scanout_rotation();
 	drmModeFreeFB(fb);
 	return true;
+}
+
+// nouveau reports modifier 0 for a framebuffer added without modifiers, but scans it out with the
+// buffer's own tiling. Mesa's nv50 driver (GeForce 8 to 300 series) has no modifier support and
+// allocates every 32 bpp scanout buffer block-linear, so the compositor's frames there look linear
+// and are not. Mark those implicit, so the GPU path imports them without a modifier and the driver
+// applies the tiling it recorded for the buffer.
+static void kvm_drm_resolve_implicit_layout(const kvm_drm_device *dev, kvm_drm_scanout_frame *frame)
+{
+	struct drm_nouveau_gem_info info;
+
+	if (!dev->nouveau || frame->plane_count != 1 || frame->modifier != DRM_FORMAT_MOD_LINEAR) { return; }
+	memset(&info, 0, sizeof(info));
+	info.handle = frame->handle;
+	if (drmIoctl(dev->fd, DRM_IOCTL_NOUVEAU_GEM_INFO, &info) == 0 && (info.tile_flags & NOUVEAU_GEM_TILE_LAYOUT_MASK) != 0)
+	{
+		frame->modifier = DRM_FORMAT_MOD_INVALID;
+	}
 }
 
 static uint32_t kvm_drm_bytes_per_pixel(uint32_t format)
@@ -3445,9 +3513,11 @@ void *kvm_server_mainloop_drm(void *parm)
 				rgbBufferSize = rgbSize;
 			}
 
+			kvm_drm_resolve_implicit_layout(dev, &frame);
+
 			// Multi-plane framebuffers (CCS) must take the GPU path even if the modifier looked linear;
 			// the CPU readback below only understands a single contiguous plane.
-			if (frame.plane_count > 1 || (frame.modifier != DRM_FORMAT_MOD_INVALID && frame.modifier != DRM_FORMAT_MOD_LINEAR))
+			if (frame.plane_count > 1 || frame.modifier != DRM_FORMAT_MOD_LINEAR)
 			{
 				if (drm_debug >= 2 && lastLoggedPath != 1)
 				{
