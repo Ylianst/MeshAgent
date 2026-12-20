@@ -23,17 +23,18 @@ var duplex = require('stream').Duplex;
 
 function convertToMSDOSTime(datetimestring)
 {
-    // '2020-06-17T20:58:29Z';
+    // DOS times are local time and only cover 1980 to 2107
+    var d = new Date(datetimestring);
+    if (!(d.getFullYear() >= 1980)) { d = new Date(1980, 0, 1); }
+    if (d.getFullYear() > 2107) { d = new Date(2107, 11, 31, 23, 59, 58); }
 
-    var datepart = datetimestring.split('T')[0].split('-');
-    dt = (parseInt(datepart[0]) - 1980) << 9;
-    dt |= (parseInt(datepart[1]) << 5);
-    dt |= (parseInt(datepart[2]));
+    var dt = (d.getFullYear() - 1980) << 9;
+    dt |= ((d.getMonth() + 1) << 5);
+    dt |= d.getDate();
 
-    var timepart = datetimestring.split('T')[1].split(':');
-    var tmp = (parseInt(timepart[0]) << 11);
-    tmp |= (parseInt(timepart[1]) << 5);
-    tmp |= (parseInt(timepart[2].split('Z')[0]) / 2);
+    var tmp = (d.getHours() << 11);
+    tmp |= (d.getMinutes() << 5);
+    tmp |= (d.getSeconds() / 2);
 
     return ({ date: dt, time: tmp });
 }

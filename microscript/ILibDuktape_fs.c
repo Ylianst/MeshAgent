@@ -1491,7 +1491,12 @@ char *ILibDuktape_fs_convertTime(uint64_t st, char *dest, int destLen)
 	
 	len = (int)strftime(dest, destLen, "%Y-%m-%dT%H:%M:%SZ", &x);
 #else
-	len = (int)strftime(dest, destLen, "%Y-%m-%dT%H:%M:%SZ", localtime((time_t*)&(st)));
+	time_t t = (time_t)st;
+	struct tm x;
+
+	// tmpfs accepts times a struct tm cannot hold, duk_push_string() turns NULL into null
+	if (gmtime_r(&t, &x) == NULL) { return(NULL); }
+	len = (int)strftime(dest, destLen, "%Y-%m-%dT%H:%M:%SZ", &x);
 #endif
 	dest[len] = 0;
 	return(dest);
