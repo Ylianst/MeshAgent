@@ -1781,11 +1781,9 @@ duk_ret_t ILibDuktape_MeshAgent_ServerInfo(duk_context *ctx)
 	duk_push_string(ctx, agent->serverip); duk_put_prop_string(ctx, -2, "ServerIP");
 
 #ifndef MICROSTACK_NOTLS
-	if (agent->controlChannel != NULL)
+	if (agent->controlChannelCert != NULL)
 	{
-		X509 *cert = ILibWebClient_SslGetCert(agent->controlChannel);
-		ILibDuktape_TLS_X509_PUSH(ctx, cert);
-		X509_free(cert);
+		ILibDuktape_TLS_X509_PUSH(ctx, agent->controlChannelCert);
 	}
 	else
 	{
@@ -2758,6 +2756,12 @@ void MeshServer_ServerAuthenticated(ILibWebClient_StateObject WebStateObject, Me
 	// TODO: Verify with Bryan that only the core module will get this. No other modules should.
 	if (agent->serverAuthState == 3) 
 	{
+#ifndef MICROSTACK_NOTLS
+		// The core trusts tunnels and downloads that show this certificate, so only take it from a connection the server
+		// has authenticated on. Whoever answers a reconnect first never gets theirs trusted.
+		if (agent->controlChannelCert != NULL) { X509_free(agent->controlChannelCert); }
+		agent->controlChannelCert = ILibWebClient_SslGetCert(WebStateObject);
+#endif
 		ILibDuktape_MeshAgent_PUSH(agent->meshCoreCtx, agent->chain);				// [agent]
 		duk_get_prop_string(agent->meshCoreCtx, -1, "emit");						// [agent][emit]
 		duk_swap_top(agent->meshCoreCtx, -2);										// [emit][this]
@@ -6643,6 +6647,7 @@ void MeshAgent_Destroy(MeshAgentHostContainer* agent)
 	util_freecert(&agent->clientcert);
 	util_freecert(&agent->selftlscert);
 	util_freecert(&agent->selfcert);
+	if (agent->controlChannelCert != NULL) { X509_free(agent->controlChannelCert); agent->controlChannelCert = NULL; }
 #endif
 
 	if (agent->masterDb != NULL) { ILibSimpleDataStore_Close(agent->masterDb); agent->masterDb = NULL; }

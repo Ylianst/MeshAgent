@@ -237,6 +237,7 @@ typedef struct MeshAgentHostContainer
 	struct util_cert selftlscert;
 	struct util_cert clientcert;			// Optional mTLS client cert, set with the "ClientCertPem" setting
 	char serverWebHash[UTIL_SHA384_HASHSIZE];
+	X509 *controlChannelCert;				// Certificate of the last control channel the server authenticated, kept while reconnecting
 #endif
 
 	char serverNonce[UTIL_SHA384_HASHSIZE];
