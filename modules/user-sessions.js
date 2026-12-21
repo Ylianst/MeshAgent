@@ -1143,21 +1143,24 @@ function UserSessions()
             var ret = {};
             if (process.platform == 'linux')
             {
-                var child = require('child_process').execFile('/bin/sh', ['sh']);
-                child.stdout.str = ''; child.stdout.on('data', function (c) { this.str += c.toString(); });
-                child.stderr.str = ''; child.stderr.on('data', function (c) { this.str += c.toString(); });
-
-                child.stdin.write("cat /proc/" + pid + "/environ | tr '\\0' '\\t' |" + ' awk -F"\t" \'{ printf "{"; for(i=1;i<NF;++i) { if(i>1) {printf ",";} x=split($i, tok, "="); printf "\\"%s\\": \\"%s\\"", tok[1], substr($i, 2+length(tok[1])); } printf "}"; }\'');
-                child.stdin.write('\nexit\n');
-                child.waitExit();
-
                 try
                 {
-                    return (JSON.parse(child.stdout.str.trim()));
+                    var buf = require('fs').readFileSync('/proc/' + pid + '/environ');
+                    var start = 0, v, eq;
+                    // Buffer.toString() stops at the first NUL, so split the bytes
+                    for (var i = 0; i < buf.length; ++i)
+                    {
+                        if (buf[i] == 0)
+                        {
+                            v = buf.slice(start, i).toString();
+                            eq = v.indexOf('=');
+                            if (eq > 0) { ret[v.substring(0, eq)] = v.substring(eq + 1); }
+                            start = i + 1;
+                        }
+                    }
                 }
                 catch(ee)
                 {
-                    return ({});
                 }
             }
             else if (process.platform == 'freebsd')
