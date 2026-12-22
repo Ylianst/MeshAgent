@@ -1185,6 +1185,18 @@ void kvm_server_sighandler(int signum, siginfo_t *info, void *context)
 	g_shutdown = 1;
 }
 
+// Logs once per capture child, since the segment is made again for every frame.
+static void kvm_x11_shm_owner_failed(const char *call, uid_t serverUid)
+{
+	static int logged = 0;
+
+	if (logged == 0)
+	{
+		logged = 1;
+		fprintf(stderr, "KVM: cannot hand the X11 capture segment to X server uid %d, %s failed (errno=%d)\n", (int)serverUid, call, errno);
+	}
+}
+
 // The X server attaches the capture segment as its own user, which is not us when a greeter is captured as root,
 // so the segment goes to that user and we keep access as its creator.
 static void kvm_x11_shm_owner(Display *display, int shmid)
@@ -1195,16 +1207,17 @@ static void kvm_x11_shm_owner(Display *display, int shmid)
 	struct { pid_t pid; uid_t uid; gid_t gid; } peer;	// struct ucred, which glibc only declares with _GNU_SOURCE
 	socklen_t len = sizeof(peer);
 
-	if (getsockopt(x11_exports->XConnectionNumber(display), SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) { return; }
+	if (getsockopt(x11_exports->XConnectionNumber(display), SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) { kvm_x11_shm_owner_failed("SO_PEERCRED", (uid_t)-1); return; }
 	serverUid = peer.uid;
 #else
 	gid_t serverGid;
 
-	if (getpeereid(x11_exports->XConnectionNumber(display), &serverUid, &serverGid) != 0) { return; }
+	if (getpeereid(x11_exports->XConnectionNumber(display), &serverUid, &serverGid) != 0) { kvm_x11_shm_owner_failed("getpeereid", (uid_t)-1); return; }
 #endif
-	if (serverUid == 0 || serverUid == geteuid() || shmctl(shmid, IPC_STAT, &ds) != 0) { return; }
+	if (serverUid == 0 || serverUid == geteuid()) { return; }
+	if (shmctl(shmid, IPC_STAT, &ds) != 0) { kvm_x11_shm_owner_failed("IPC_STAT", serverUid); return; }
 	ds.shm_perm.uid = serverUid;
-	shmctl(shmid, IPC_SET, &ds);
+	if (shmctl(shmid, IPC_SET, &ds) != 0) { kvm_x11_shm_owner_failed("IPC_SET", serverUid); }
 }
 
 void* kvm_server_mainloop_x11(void* parm)
