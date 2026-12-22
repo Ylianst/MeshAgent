@@ -47,6 +47,16 @@ if (process.platform == 'linux' || process.platform == 'darwin' || process.platf
     }
 }
 
+//
+// Helper function to run notify-send in the context of the logged in user. Returns null if the session information is not usable
+//
+function notifySendAsUser(retVal)
+{
+    var xdg = require('user-sessions').findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR');
+    if (!retVal.xinfo || !/^:[0-9]+(\.[0-9]+)?$/.test(retVal.xinfo.display) || !/^\/run\/user\/[0-9]+$/.test(xdg)) { return (null); }
+    return (require('child_process').execFile(require('message-box').notifysend.path, ['notify-send', '--', retVal.title, retVal.caption], { uid: retVal.consoleUid, env: { DISPLAY: retVal.xinfo.display, XDG_RUNTIME_DIR: xdg } }));
+}
+
 function Toaster()
 {
     this._ObjectID = 'toaster';
@@ -176,9 +186,8 @@ function Toaster()
                                 if (require('user-sessions').whoami() == 'root')
                                 {
                                     // We're root, so we must run in correct context
-                                    var xdg = require('user-sessions').findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR'); if (xdg == null) { xdg = ''; }
-                                    retVal.child = require('child_process').execFile('/bin/sh', ['sh']);
-                                    retVal.child.stdin.write('su - ' + retVal.username + ' -c "export DISPLAY=' + retVal.xinfo.display + '; export XDG_RUNTIME_DIR=' + xdg + '; notify-send \'' + retVal.title + '\' \'' + retVal.caption + '\'"\nexit\n');
+                                    retVal.child = notifySendAsUser(retVal);
+                                    if (retVal.child == null) { retVal._rej('Cannot display user notification, no usable display was found'); return (retVal); }
                                 }
                                 else
                                 {
@@ -253,9 +262,8 @@ function Toaster()
                                 if (require('user-sessions').whoami() == 'root')
                                 {
                                     // We're root, so we must run in correct context
-                                    var xdg = require('user-sessions').findEnv(retVal.consoleUid, 'XDG_RUNTIME_DIR'); if (xdg == null) { xdg = ''; }
-                                    retVal.child = require('child_process').execFile('/bin/sh', ['sh']);
-                                    retVal.child.stdin.write('su - ' + retVal.username + ' -c "export DISPLAY=' + retVal.xinfo.display + '; export XDG_RUNTIME_DIR=' + xdg + '; notify-send \'' + retVal.title + '\' \'' + retVal.caption + '\'"\nexit\n');
+                                    retVal.child = notifySendAsUser(retVal);
+                                    if (retVal.child == null) { retVal._rej('Cannot display user notification, no usable display was found'); return (retVal); }
                                 }
                                 else
                                 {
