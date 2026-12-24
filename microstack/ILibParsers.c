@@ -50,6 +50,12 @@ limitations under the License.
 #ifndef WIN32
 #include <sys/resource.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if !defined(__NR_close_range) && (defined(__i386__) || (defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__) || defined(__ARM_EABI__) || defined(__riscv))
+#define __NR_close_range 436	// Linux 5.9, missing from older kernel headers
+#endif
+#endif
 
 #ifdef _MINCORE
 #define strncmp(a,b,c) strcmp(a,b)
@@ -1767,6 +1773,23 @@ void ILibChain_SafeAddSink(void *object)
 }
 
 #ifdef _POSIX
+// Close everything above stderr, so that a spawned process does not keep the agent's sockets, database and pipes open.
+// This also runs in the child of a vfork(), which borrows the agent's memory and thread: keep it to plain system calls.
+void ILibCloseDescriptors_Child()
+{
+#if defined(__linux__)
+	struct rlimit limit;
+	int fd, max = 65536;	// Bounds the loop when the limit is huge. The agent uses select(), so its descriptors are far below this
+
+#ifdef __NR_close_range
+	if (syscall(__NR_close_range, 3U, ~0U, 0U) == 0) { return; }
+#endif
+	// Kernels before 5.9. Not close(), which is a thread cancellation point
+	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < (rlim_t)max) { max = (int)limit.rlim_cur; }
+	for (fd = 3; fd < max; ++fd) { syscall(__NR_close, fd); }
+#endif
+}
+
 void ILibChain_SignalSink(int signum)
 {
 	if (g_signalHandlers[signum] != NULL)
@@ -2870,6 +2893,7 @@ void ILib_POSIX_CrashHandler(int code)
 
 				dup2(fd[1], STDOUT_FILENO);
 				close(fd[1]);
+				ILibCloseDescriptors_Child();
 
 				((char**)ILib_POSIX_CrashParamBuffer)[1] = ptr;
 				execv("/usr/bin/addr2line", (char**)ILib_POSIX_CrashParamBuffer);
@@ -2991,6 +3015,7 @@ void ILibChain_DebugOffset(char *buffer, int bufferLen, uint64_t addrOffset)
 
 			dup2(fd[1], STDOUT_FILENO);
 			close(fd[1]);
+			ILibCloseDescriptors_Child();
 			
 			execv("/usr/bin/addr2line", (char**)ILib_POSIX_CrashParamBuffer);
 			if (write(STDOUT_FILENO, "??:0", 4)) {}

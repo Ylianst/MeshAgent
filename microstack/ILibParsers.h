@@ -1097,6 +1097,8 @@ int ILibIsRunningOnChainThread(void* chain);
 	#define ILibVForkPrepareSignals_Parent_Finished(sigset) sigfillset(sigset);sigprocmask(SIG_UNBLOCK,sigset,NULL);
 	// The mask from Parent_Init survives exec, so clear it once the handlers are back to SIG_DFL
 	#define ILibVForkPrepareSignals_Child() {struct sigaction act;sigset_t mask;for(int signum=1;signum<32;++signum){_ILibVForkPrepareSignals_clear(&act);ignore_result(sigaction(signum,&act, NULL));}sigemptyset(&mask);sigprocmask(SIG_SETMASK,&mask,NULL);}
+	// Call in the child of a fork() or vfork(), right before exec, once stdin/stdout/stderr are in place
+	void ILibCloseDescriptors_Child();
 #endif
 
 	typedef void(*ILibChain_SignalHandler)(void *chain, int signum, void *user);

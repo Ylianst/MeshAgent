@@ -484,6 +484,7 @@ int MeshAgent_Helper_CommandLine(char **commands, char **result, int *resultLen)
 		dup2(outputPipe[1], STDERR_FILENO);
 		close(inputPipe[0]);
 		close(outputPipe[1]);
+		ILibCloseDescriptors_Child();
 
 		execv("/bin/sh", (char*[]) {"sh", NULL});
 		_exit(1);
@@ -6323,6 +6324,7 @@ int MeshAgent_System(char *cmd)
 	if(pid == 0)
 	{
 		// Child
+		ILibCloseDescriptors_Child();
 		execv("/bin/sh", (char**)(char*[]) { "sh", "-c", cmd, (char*)0 });
 		_exit(1);
 	}

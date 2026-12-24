@@ -756,6 +756,7 @@ static int ILibCrypto_QueryOpenSSLCertDir(X509_STORE *store, const char *openssl
 		close(pipefd[0]);
 		dup2(pipefd[1], STDOUT_FILENO);
 		close(pipefd[1]);
+		ILibCloseDescriptors_Child();
 
 		char *childArgv[] = { (char*)opensslPath, (char*)"version", (char*)"-d", NULL };
 		char *childEnvp[] = { (char*)"PATH=/usr/bin:/bin", NULL };

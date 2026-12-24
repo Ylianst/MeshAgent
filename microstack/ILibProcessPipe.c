@@ -1015,6 +1015,7 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 		{
 			ignore_result(setsid());
 		}
+		ILibCloseDescriptors_Child();
 
 		if (vars != NULL)
 		{
