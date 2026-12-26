@@ -78,6 +78,7 @@ void BreakSink(int s)
 #if defined(_LINKVM) && defined(__APPLE__)
 extern void* kvm_server_mainloop(void *parm);
 extern void senddebug(int val);
+#include "meshcore/KVM/MacOS/mac_permissions.h"
 ILibTransport_DoneState kvm_serviceWriteSink(char *buffer, int bufferLen, void *reserved)
 {
 	ignore_result(write(STDOUT_FILENO, (void*)buffer, bufferLen));
@@ -294,6 +295,8 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 		// arbitrary asids on Tahoe).
 		extern int ILibProcessPipe_JoinUserAuditSession_OSX_PostExec(uid_t uid);
 		ILibProcessPipe_JoinUserAuditSession_OSX_PostExec(getuid());
+		// Without a LaunchAgent this child is the only process of the user that can ask
+		if (getuid() != 0) { macperm_prompt_start(MACPERM_PROMPT_EXIT); }
 		kvm_server_mainloop(NULL);
 		return 0;
 	}
@@ -326,8 +329,14 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 				"/tmp/meshagent-kvm-%u.sock", (unsigned)getuid());
 			kvm_set_listener_path(defaultPath);
 		}
+		// The login window instance runs as root and has nobody to ask
+		if (getuid() != 0) { macperm_prompt_start(MACPERM_PROMPT_RESTART); }
 		kvm_server_mainloop((void*)(uint64_t)getpid());
 		return 0;
+	}
+	else if (argc > 1 && strcasecmp(argv[1], "-kvmpermcheck") == 0)
+	{
+		return(macperm_granted());
 	}
 #endif
 
@@ -421,6 +430,9 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 	wmain_free(argv);
 	_CrtDumpMemoryLeaks();
 #else
+#if defined(_LINKVM) && defined(__APPLE__)
+	macperm_prefs_prepare();
+#endif
 	agentHost = MeshAgent_Create(capabilities);
 	agentHost->meshCoreCtx_embeddedScript = integratedJavaScript;
 	agentHost->meshCoreCtx_embeddedScriptLen = integratedJavaScriptLen;
