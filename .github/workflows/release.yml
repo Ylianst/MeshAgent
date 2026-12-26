@@ -31,6 +31,12 @@ jobs:
   macos:
     needs: validate
     uses: ./.github/workflows/mac-build.yml
+    secrets:
+      MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+      MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+      # MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      # MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+      # MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
   freebsd:
     needs: validate
     uses: ./.github/workflows/freebsd-build.yml

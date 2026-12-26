@@ -1,10 +1,22 @@
 name: macOS Build
 run-name: Build MacOS versions of MeshAgent
 on:
+  workflow_dispatch:
   push:
     branches: ['**']
   pull_request:
   workflow_call:
+    secrets:
+      MACOS_SIGN_P12:
+        required: false
+      MACOS_SIGN_PASSWORD:
+        required: false
+      # MACOS_NOTARY_KEY:
+      #   required: false
+      # MACOS_NOTARY_KEY_ID:
+      #   required: false
+      # MACOS_NOTARY_ISSUER_ID:
+      #   required: false
 permissions:
   contents: read
 
@@ -53,7 +65,57 @@ jobs:
         run: |
           lipo -create binaries/meshagent_osx-arm-64 binaries/meshagent_osx-x86-64 -output meshagent_osx-universal-64
           lipo meshagent_osx-universal-64 -verify_arch arm64 x86_64
-          codesign --force --sign - meshagent_osx-universal-64
+      # macOS ties a privacy grant to the signature. With an ad-hoc one that is the hash of the binary, so every update loses the grants.
+      # MACOS_SIGN_P12 is a base64 encoded .p12 with a code signing certificate. A fork sets its own to replace the certificate.
+      - name: Sign
+        env:
+          P12: ${{ secrets.MACOS_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+        run: |
+          IDENTITY=-
+          if [ -n "$P12" ]; then
+            KEYCHAIN="$RUNNER_TEMP/sign.keychain-db"
+            KEYCHAIN_PASSWORD=$(uuidgen)
+            trap 'rm -f "$RUNNER_TEMP/sign.p12"; security delete-keychain "$KEYCHAIN" || true' EXIT
+            echo "$P12" | base64 -D > "$RUNNER_TEMP/sign.p12"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security import "$RUNNER_TEMP/sign.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+            security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+            IDENTITY=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/ 1\) / {print $2; exit}')
+            if [ -z "$IDENTITY" ]; then echo "MACOS_SIGN_P12 has no code signing certificate with its key"; exit 1; fi
+          fi
+          for f in binaries/meshagent_osx-arm-64 binaries/meshagent_osx-x86-64 meshagent_osx-universal-64; do
+            codesign --force --identifier meshagent --options runtime --sign "$IDENTITY" "$f"
+          done
+      # Notarization by Apple, only possible when MACOS_SIGN_P12 holds a Developer ID certificate. See docs/macos-signing.md.
+      # To use it, uncomment this step and the MACOS_NOTARY lines above and in release.yml, and add --timestamp to codesign in the Sign step.
+      # - name: Notarize
+      #   if: github.ref_type == 'tag'
+      #   env:
+      #     NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      #     NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+      #     NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+      #   run: |
+      #     trap 'rm -f "$RUNNER_TEMP/notary.p8"' EXIT
+      #     echo "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+      #     zip -j "$RUNNER_TEMP/meshagent.zip" binaries/meshagent_osx-arm-64 binaries/meshagent_osx-x86-64 meshagent_osx-universal-64
+      #     xcrun notarytool submit "$RUNNER_TEMP/meshagent.zip" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait | tee "$RUNNER_TEMP/notary.log"
+      #     grep -q "status: Accepted" "$RUNNER_TEMP/notary.log"
+      # Replaces the single architecture builds, which their own jobs uploaded before this signature
+      - uses: actions/upload-artifact@v7
+        with:
+          name: meshagent-macos-arm64
+          path: binaries/meshagent_osx-arm-64
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: meshagent-macos-x86_64
+          path: binaries/meshagent_osx-x86-64
+          if-no-files-found: error
+          overwrite: true
       - uses: actions/upload-artifact@v7
         with:
           name: meshagent-macos-universal
