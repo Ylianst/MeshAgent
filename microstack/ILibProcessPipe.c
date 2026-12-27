@@ -188,6 +188,7 @@ typedef struct ILibProcessPipe_PipeObject
 	void *mOverlapped_opaqueData, *user3, *user4;
 #else
 	int mPipe_ReadEnd, mPipe_WriteEnd;
+	int closeWhenSent;
 #endif
 	char *metadata;
 	int PAUSED;
@@ -228,6 +229,7 @@ typedef struct ILibProcessPipe_WriteData
 {
 	char *buffer;
 	int bufferLen;
+	int bufferSent;
 	ILibTransport_MemoryOwnership ownership;
 }ILibProcessPipe_WriteData;
 
@@ -296,6 +298,64 @@ char * ILibProcessPipe_Manager_OnQuery(void *chain, void *object, int fd, size_t
 	}
 	return(ret);
 }
+// Non-zero when ILibProcessPipe_Pipe_Write() left data in the queue because the pipe was full
+int ILibProcessPipe_Process_HasQueued(ILibProcessPipe_PipeObject *pipeObject)
+{
+	int queued;
+	if (pipeObject->WriteBuffer == NULL) { return(0); }
+	ILibQueue_Lock(pipeObject->WriteBuffer);
+	queued = ILibQueue_IsEmpty(pipeObject->WriteBuffer) == 0 ? 1 : 0;
+	ILibQueue_UnLock(pipeObject->WriteBuffer);
+	return(queued);
+}
+// Sends the queued data when select() reports room in the pipe, the same job ILibProcessPipe_Process_WindowsWriteHandler() does on windows
+void ILibProcessPipe_Process_SendQueued(ILibProcessPipe_PipeObject *pipeObject, void *node)
+{
+	ILibProcessPipe_WriteData *data;
+	int result, err = 0;
+
+	ILibQueue_Lock(pipeObject->WriteBuffer);
+	while ((data = (ILibProcessPipe_WriteData*)ILibQueue_PeekQueue(pipeObject->WriteBuffer)) != NULL)
+	{
+		while (data->bufferSent < data->bufferLen)
+		{
+			result = (int)write(pipeObject->mPipe_WriteEnd, data->buffer + data->bufferSent, data->bufferLen - data->bufferSent);
+			if (result > 0) { data->bufferSent += result; continue; }
+			err = result < 0 ? errno : EAGAIN;
+			if (err != EINTR) { break; }
+		}
+		if (data->bufferSent < data->bufferLen) { break; }
+		ILibQueue_DeQueue(pipeObject->WriteBuffer);
+		ILibProcessPipe_WriteData_Destroy(data);
+	}
+
+	if (data == NULL)
+	{
+		// A pipe with a reader stays listed, and its handler is the read handler, not a SendOK handler
+		int writeOnly = pipeObject->buffer == NULL ? 1 : 0;
+		if (writeOnly != 0) { ILibLinkedList_Remove(node); }
+		if (pipeObject->closeWhenSent != 0) { close(pipeObject->mPipe_WriteEnd); pipeObject->mPipe_WriteEnd = -1; }
+		ILibQueue_UnLock(pipeObject->WriteBuffer);
+		if (writeOnly != 0 && pipeObject->handler != NULL) { ((ILibProcessPipe_GenericSendOKHandler)pipeObject->handler)(pipeObject->user1, pipeObject->user2); }
+	}
+	else if (err != EAGAIN && err != EWOULDBLOCK)
+	{
+		// Reported like a closed read end: the node is flagged, the owner is told, and the pipe is left for the owner to free
+		while ((data = (ILibProcessPipe_WriteData*)ILibQueue_DeQueue(pipeObject->WriteBuffer)) != NULL)
+		{
+			ILibProcessPipe_WriteData_Destroy(data);
+		}
+		if (pipeObject->closeWhenSent != 0) { close(pipeObject->mPipe_WriteEnd); pipeObject->mPipe_WriteEnd = -1; }
+		ILibQueue_UnLock(pipeObject->WriteBuffer);
+		ILibRemoteLogging_printf(ILibChainGetLogger(pipeObject->manager->ChainLink.ParentChain), ILibRemoteLogging_Modules_Microstack_Pipe, ILibRemoteLogging_Flags_VerbosityLevel_1, "ILibProcessPipe[SendQueued]: BrokenPipe(%d) on Pipe: %p", err, (void*)pipeObject);
+		((int*)ILibLinkedList_GetExtendedMemory(node))[0] = 1;
+		if (pipeObject->brokenPipeHandler != NULL) { ((ILibProcessPipe_GenericBrokenPipeHandler)pipeObject->brokenPipeHandler)(pipeObject); }
+	}
+	else
+	{
+		ILibQueue_UnLock(pipeObject->WriteBuffer);
+	}
+}
 void ILibProcessPipe_Manager_OnPreSelect(void* object, fd_set *readset, fd_set *writeset, fd_set *errorset, int* blocktime)
 {
 	ILibProcessPipe_Manager_Object *man = (ILibProcessPipe_Manager_Object*)object;
@@ -312,9 +372,11 @@ void ILibProcessPipe_Manager_OnPreSelect(void* object, fd_set *readset, fd_set *
 			node = nextnode;
 			continue;
 		}
-		if (ILibMemory_CanaryOK(j) && j->mPipe_ReadEnd != -1)
+		if (ILibMemory_CanaryOK(j))
 		{
-			FD_SET(j->mPipe_ReadEnd, readset);
+			// A pipe that is listed for its queued data has no buffer or is PAUSED, and must not be read
+			if (j->mPipe_ReadEnd != -1 && j->buffer != NULL && j->PAUSED == 0) { FD_SET(j->mPipe_ReadEnd, readset); }
+			if (j->mPipe_WriteEnd != -1 && ILibProcessPipe_Process_HasQueued(j) != 0) { FD_SET(j->mPipe_WriteEnd, writeset); }
 		}
 		node = nextnode;
 	}
@@ -336,7 +398,12 @@ void ILibProcessPipe_Manager_OnPostSelect(void* object, int slct, fd_set *readse
 		nextNode = ILibLinkedList_GetNextNode(node);
 		if (ILibMemory_CanaryOK(node) && ILibMemory_CanaryOK(j))
 		{
-			if (j->mPipe_ReadEnd != -1 && FD_ISSET(j->mPipe_ReadEnd, readset) != 0)
+			// One of the two per pass, because each can end in a broken pipe handler that frees the pipe
+			if (j->mPipe_WriteEnd != -1 && FD_ISSET(j->mPipe_WriteEnd, writeset) != 0 && ILibProcessPipe_Process_HasQueued(j) != 0)
+			{
+				ILibProcessPipe_Process_SendQueued(j, node);
+			}
+			else if (j->mPipe_ReadEnd != -1 && j->buffer != NULL && j->PAUSED == 0 && FD_ISSET(j->mPipe_ReadEnd, readset) != 0)
 			{
 				ILibProcessPipe_Process_ReadHandler(j);
 			}
@@ -1277,7 +1344,11 @@ void ILibProcessPipe_Process_SetWriteHandler(ILibProcessPipe_PipeObject *pipeObj
 void ILibProcessPipe_Process_StartPipeReaderWriterEx(void *object)
 {
 	ILibProcessPipe_PipeObject* pipeObject = (ILibProcessPipe_PipeObject*)object;
-	ILibLinkedList_AddTail(pipeObject->manager->ActivePipes, pipeObject);
+	// A full pipe and a resume both end up here, and ILibProcessPipe_FreePipe() removes only one entry
+	if (ILibLinkedList_GetNode_Search(pipeObject->manager->ActivePipes, NULL, pipeObject) == NULL)
+	{
+		ILibLinkedList_AddTail(pipeObject->manager->ActivePipes, pipeObject);
+	}
 }
 
 void ILibProcessPipe_Pipe_Pause(ILibProcessPipe_Pipe pipeObject)
@@ -1297,7 +1368,8 @@ void ILibProcessPipe_Pipe_Pause(ILibProcessPipe_Pipe pipeObject)
 		//ILibChain_RemoveWaitHandle(p->manager->ChainLink.ParentChain, p->mOverlapped->hEvent);
 	}
 #else
-	ILibLinkedList_Remove(ILibLinkedList_GetNode_Search(p->manager->ActivePipes, NULL, pipeObject));
+	// With queued data the pipe stays listed for the write, and PAUSED keeps it from being read
+	if (ILibProcessPipe_Process_HasQueued(p) == 0) { ILibLinkedList_Remove(ILibLinkedList_GetNode_Search(p->manager->ActivePipes, NULL, pipeObject)); }
 #endif
 }
 
@@ -1679,6 +1751,15 @@ void ILibProcessPipe_Pipe_Close(ILibProcessPipe_Pipe po)
 		CloseHandle(pipeObject->mPipe_WriteEnd);
 		pipeObject->mPipe_WriteEnd = NULL;
 #else
+		int queued = 0;
+		if (pipeObject->WriteBuffer != NULL)
+		{
+			ILibQueue_Lock(pipeObject->WriteBuffer);
+			if (ILibQueue_IsEmpty(pipeObject->WriteBuffer) == 0) { pipeObject->closeWhenSent = queued = 1; }
+			ILibQueue_UnLock(pipeObject->WriteBuffer);
+		}
+		// Closing now would drop the queued data, so ILibProcessPipe_Process_SendQueued() closes the pipe after the last block
+		if (queued != 0) { return; }
 		close(pipeObject->mPipe_WriteEnd);
 		pipeObject->mPipe_WriteEnd = -1;
 #endif
@@ -1703,6 +1784,8 @@ ILibTransport_DoneState ILibProcessPipe_Pipe_Write(ILibProcessPipe_Pipe po, char
 	ILibQueue_Lock(pipeObject->WriteBuffer);
 	if (ILibQueue_IsEmpty(pipeObject->WriteBuffer) == 0)
 	{
+		// Queued behind an earlier block, which is not an error: the data is sent when the pipe has room
+		retVal = ILibTransport_DoneState_INCOMPLETE;
 		ILibQueue_EnQueue(pipeObject->WriteBuffer, ILibProcessPipe_WriteData_Create(buffer, bufferLen, ownership));
 	}
 	else
