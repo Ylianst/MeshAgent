@@ -33,6 +33,8 @@ void kvm_pause(int pause);
 void* kvm_relay_setup(char *exePath, void *processPipeMgr, ILibKVM_WriteHandler writeHandler, void *reserved, int uid);
 void kvm_relay_reset();
 void kvm_cleanup();
+// In agentcore.c, called when the -kvm0 child of a session exits
+void ILibDuktape_MeshAgent_RemoteDesktop_KVM_Exited(void *reserved);
 
 #endif /* LINUX_KVM_H_ */
 
