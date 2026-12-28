@@ -1011,8 +1011,9 @@ void ILibDuktape_ScriptContainer_Process_SignalListener_PostSelect(void* object,
 
 	if (FD_ISSET(SignalDescriptors[0], readset))
 	{
-		if((bytesRead = read(SignalDescriptors[0], sigbuffer, sizeof(int))) == sizeof(int) && ((int*)sigbuffer)[0] < sizeof(sigbuffer) &&
-			(bytesRead += read(SignalDescriptors[0], sigbuffer + sizeof(int), ((int*)sigbuffer)[0])) == ((int*)sigbuffer)[0])
+		// The length includes itself, so only the rest is read here. Any more would be the start of the next signal
+		if((bytesRead = read(SignalDescriptors[0], sigbuffer, sizeof(int))) == sizeof(int) && ((int*)sigbuffer)[0] >= 2 * sizeof(int) && ((int*)sigbuffer)[0] < sizeof(sigbuffer) &&
+			(bytesRead += read(SignalDescriptors[0], sigbuffer + sizeof(int), ((int*)sigbuffer)[0] - sizeof(int))) == ((int*)sigbuffer)[0])
 		{
 			duk_push_global_object(ctx);											//[g]
 			duk_get_prop_string(ctx, -1, "setImmediate");							//[g][immediate]
@@ -1022,7 +1023,7 @@ void ILibDuktape_ScriptContainer_Process_SignalListener_PostSelect(void* object,
 			memcpy_s(tmp, ((int*)sigbuffer)[0], sigbuffer, ((int*)sigbuffer)[0]);
 			duk_pcall_method(ctx, 2); duk_pop(ctx);									// ...
 		}
-		else if(bytesRead == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+		else if(bytesRead >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
 		{
 			close(SignalDescriptors[0]);
 			close(SignalDescriptors[1]);
