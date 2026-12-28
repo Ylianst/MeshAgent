@@ -3616,7 +3616,7 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 #ifdef WIN32
 				Sleep(100); 
 #else
-				sleep(100);
+				usleep(100000);
 #endif
 			}
 
