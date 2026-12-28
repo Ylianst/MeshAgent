@@ -2853,6 +2853,29 @@ void MeshServer_SendAgentInfo(MeshAgentHostContainer* agent, ILibWebClient_State
 	if (agent->serverAuthState == 3) { MeshServer_ServerAuthenticated(WebStateObject, agent); }
 }
 
+// This agent can't use the update it got. The server took the core away for it, and sends it again to an agent that reports to have none.
+void MeshServer_selfupdate_failed(MeshAgentHostContainer *agent, char *reason)
+{
+	char cmd[] = { 0, MeshCommand_CoreModuleHash, 0, 0 };
+	int len;
+
+	// Don't leave a part of the update behind, the disk may be full
+#ifdef WIN32
+	util_deletefile(MeshAgent_MakeAbsolutePath(agent->exePath, ".update.exe"));
+	util_deletefile(MeshAgent_MakeAbsolutePath(agent->exePath, ".update.exe_unzipped"));
+#else
+	util_deletefile(MeshAgent_MakeAbsolutePath(agent->exePath, ".update"));
+	util_deletefile(MeshAgent_MakeAbsolutePath(agent->exePath, ".update_unzipped"));
+#endif
+	if (agent->controlChannel == NULL || agent->serverAuthState != 3) { return; }
+
+	MeshServer_ProcessCommand(agent->controlChannel, agent, cmd, sizeof(cmd));	// Answer as if the server asked for the core
+
+	// Show what happened on the device
+	len = sprintf_s(ILibScratchPad2, sizeof(ILibScratchPad2), "{\"action\":\"sessions\",\"type\":\"msg\",\"value\":{\"1\":{\"msg\":\"Self-Update FAILED. %s\",\"icon\":3}}}", reason);
+	MeshServer_SendJSON(agent, agent->controlChannel, ILibScratchPad2, len);
+}
+
 void MeshServer_selfupdate_continue(MeshAgentHostContainer *agent)
 {
 #ifndef WIN32
@@ -2921,6 +2944,7 @@ void MeshServer_selfupdate_continue(MeshAgentHostContainer *agent)
 			_wexecve(cmd, (WCHAR*[]) { L"cmd", parms, NULL }, NULL);
 		}
 		ILIBLOGMESSAGEX("SelfUpdate -> FAILED");
+		MeshServer_selfupdate_failed(agent, "Unable to start the update");
 		return;
 	}
 #else
@@ -2985,6 +3009,7 @@ duk_ret_t MeshServer_selfupdate_unzip_error(duk_context *ctx)
 	MeshAgentHostContainer *agent = (MeshAgentHostContainer*)Duktape_GetPointerProperty(ctx, -1, MESH_AGENT_PTR);
 	duk_push_sprintf(ctx, "SelfUpdate -> FAILED to unzip update: %s", (char*)duk_safe_to_string(ctx, 0));
 	if (agent->logUpdate != 0) { ILIBLOGMESSSAGE(duk_safe_to_string(ctx, -1)); }
+	MeshServer_selfupdate_failed(agent, "Unable to unzip the update");
 	return(0);
 }
 
@@ -3524,6 +3549,7 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 				// Indicates the start of the agent update transfer
 				if (agent->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Starting download..."); }
 				util_deletefile(updateFilePath);
+				agent->updateFailed = 0;
 			} else if (cmdLen == sizeof(MeshCommand_BinaryPacket_CoreModule)) 
 			{
 				// Indicates the end of the agent update transfer
@@ -3581,6 +3607,7 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 								sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "SelfUpdate -> Error Unzipping: %s", duk_safe_to_string(agent->meshCoreCtx, -1)); 
 								ILIBLOGMESSSAGE(ILibScratchPad);
 							}
+							MeshServer_selfupdate_failed(agent, "Unable to unzip the update");
 						}
 						duk_set_top(agent->meshCoreCtx, updateTop);							// ...
 						break; // Break out here, and continue when finished unzipping (or in the case of error, abort)
@@ -3590,9 +3617,9 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 				} 
 				else 
 				{
-					// Hash check failed, delete the file and do nothing. On next server reconnect, we will try again.
+					// Hash check failed, delete the file and go on without the update.
 					if (agent->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Download Complete... Hash FAILED, aborting update..."); }
-					util_deletefile(updateFilePath);
+					MeshServer_selfupdate_failed(agent, agent->updateFailed != 0 ? "Write Error while writing update block" : "Hash check failed");
 				}
 			}
 
@@ -3611,7 +3638,7 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 #endif
 
 			// We have to try to write until it works, fopen sometimes fails
-			while (util_appendfile(updateFilePath, cmd + 4, cmdLen - 4) == 0 && ++retryCount < 4)
+			while (agent->updateFailed == 0 && util_appendfile(updateFilePath, cmd + 4, cmdLen - 4) == 0 && ++retryCount < 4)
 			{ 
 #ifdef WIN32
 				Sleep(100); 
@@ -3620,21 +3647,18 @@ void MeshServer_ProcessCommand(ILibWebClient_StateObject WebStateObject, MeshAge
 #endif
 			}
 
-			if (retryCount < 4)
+			if (retryCount == 4)
 			{
-				// Confirm we got a mesh agent update block
-				((unsigned short*)ILibScratchPad2)[0] = htons(MeshCommand_AgentUpdateBlock);             // MeshCommand_AgentHash (14), SHA384 hash of the agent executable
-				((unsigned short*)ILibScratchPad2)[1] = htons(requestid);                                // Request id
-				ILibWebClient_WebSocket_Send(WebStateObject, ILibWebClient_WebSocket_DataType_BINARY, ILibScratchPad2, 4, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete);
+				// Update Failed, so update the server with an agent message explaining what happened. A server that does not know that message during an
+				// update waits for the ACK below and then sends the rest. It is dropped here, the hash check ends the update.
+				agent->updateFailed = 1;
+				MeshServer_selfupdate_failed(agent, "Write Error while writing update block");
 			}
-			else
-			{
-				if (duk_ctx_is_alive(agent->meshCoreCtx))
-				{
-					// Update Failed, so update the server with an agent message explaining what happened, then abort the update by not sending an ACK
-					duk_eval_string_noresult(agent->meshCoreCtx, "require('MeshAgent').SendCommand({ action: 'sessions', type : 'msg', value : { 1: { msg: 'Self-Update FAILED. Write Error while writing update block', icon: 3 } } });");
-				}
-			}
+
+			// Confirm we got a mesh agent update block
+			((unsigned short*)ILibScratchPad2)[0] = htons(MeshCommand_AgentUpdateBlock);             // MeshCommand_AgentHash (14), SHA384 hash of the agent executable
+			((unsigned short*)ILibScratchPad2)[1] = htons(requestid);                                // Request id
+			ILibWebClient_WebSocket_Send(WebStateObject, ILibWebClient_WebSocket_DataType_BINARY, ILibScratchPad2, 4, ILibAsyncSocket_MemoryOwnership_USER, ILibWebClient_WebSocket_FragmentFlag_Complete);
 			break;
 		}
 	}

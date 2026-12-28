@@ -43,17 +43,21 @@ function start(updatePath)
             }
             p.dest.prom = p;
             p.dest.zipped = zipped;
-            p.dest.on('close', function () { this.zipped.close(); this.prom._res(); });
+            p.dest.size = zipped._table[zipped.files[0]].uncompressedSize;
+            p.dest.on('close', function () { this.zipped.close(); this.prom._res(this.size); });
             zipped.getStream(zipped.files[0]).pipe(p.dest);
         }
         return (p);
     })
-    .then(function ()
+    .then(function (size)
     {
         try
         {
+            // Writing to a full disk does not throw, it only leaves a shorter file
+            if (require('fs').statSync(updatePath + '_unzipped').size != size) { throw ('Unable to write ' + updatePath + '_unzipped'); }
             require('fs').unlinkSync(updatePath);
             require('fs').copyFileSync(updatePath + '_unzipped', updatePath);
+            if (require('fs').statSync(updatePath).size != size) { throw ('Unable to write ' + updatePath); }
             require('fs').unlinkSync(updatePath + '_unzipped');
         }
         catch(e)

@@ -107,6 +107,7 @@ typedef struct ILibSimpleDataStore_TableEntry
 	int valueLength;
 	char valueHash[SHA384HASHSIZE];
 	uint64_t valueOffset;
+	uint64_t compactedOffset;
 } ILibSimpleDataStore_TableEntry;
 typedef struct ILibSimpleDataStore_CacheEntry
 {
@@ -245,7 +246,7 @@ uint64_t ILibSimpleDataStore_WriteRecord(FILE *f, char* key, int keyLen, char* v
 	written += (uint64_t)fwrite(key, 1, keyLen, f);
 	offset = ILibSimpleDataStore_GetPosition(f);
 	if (value != NULL) { written += (uint64_t)fwrite(value, 1, valueLen, f); }
-	fflush(f);
+	if (fflush(f) != 0) { written = 0; } // A small record is only in the buffer until now
 
 	if (written < (sizeof(ILibSimpleDataStore_RecordHeader_NG) + keyLen + (value!=NULL?valueLen:0)))
 	{
@@ -930,6 +931,7 @@ __EXPORT_TYPE int ILibSimpleDataStore_DeleteEx(ILibSimpleDataStore dataStore, ch
 		char *tmpkey = (char*)ILibMemory_SmartAllocate(keyLen + sizeof(uint32_t));
 		memcpy_s(tmpkey, ILibMemory_Size(tmpkey), key, keyLen);
 		ILibUnaligned_Write32(tmpkey + keyLen, crc32c(0, (unsigned char*)key, (uint32_t)keyLen)); // no dataloss, capped to INT32_MAX
+		if (root->cacheTable != NULL) { free(ILibHashtable_Remove(root->cacheTable, NULL, tmpkey, (int)ILibMemory_Size(tmpkey))); } // It is there when it could not be written
 		entry = (ILibSimpleDataStore_TableEntry*)ILibHashtable_Remove(root->keyTable, NULL, tmpkey, (int)ILibMemory_Size(tmpkey));
 		if (entry != NULL)
 		{
@@ -1019,7 +1021,14 @@ void ILibSimpleDataStore_Compact_EnumerateSink(ILibHashtable sender, void *Key1,
 		}
 	}
 	
-	if (root->error == 0) { entry->valueOffset = offset; }
+	if (root->error == 0) { entry->compactedOffset = offset; }
+}
+
+// Called for each key once the compacted data store has replaced the old one, the values are read from there now
+void ILibSimpleDataStore_Compact_OffsetSink(ILibHashtable sender, void *Key1, char* Key2, int Key2Len, void *Data, void *user)
+{
+	ILibSimpleDataStore_TableEntry *entry = (ILibSimpleDataStore_TableEntry*)Data;
+	entry->valueOffset = entry->compactedOffset;
 }
 
 // Used to help with key enumeration
@@ -1097,6 +1106,7 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 	state[1] = compacted;
 	root->error = 0;
 	ILibHashtable_Enumerate(root->keyTable, ILibSimpleDataStore_Compact_EnumerateSink, state);
+	if (fclose(compacted) != 0) { root->error = 1; } // Close the temporary data store, this writes the end of it
 
 	// Check if the enumeration went as planned
 	if (root->error == 0)
@@ -1106,7 +1116,6 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 		flock(fileno(root->dataFile), LOCK_UN);
 #endif
 		fclose(root->dataFile); // Close the data store
-		fclose(compacted); // Close the temporary data store
 
 		// Now we copy the temporary data store over the data store, making it the new valid version
 #ifdef WIN32
@@ -1117,9 +1126,16 @@ __EXPORT_TYPE int ILibSimpleDataStore_Compact(ILibSimpleDataStore dataStore)
 #else
 		if (rename(tmp, root->filePath) != 0) { retVal = 1; }
 #endif
+		if (retVal == 0) { ILibHashtable_Enumerate(root->keyTable, ILibSimpleDataStore_Compact_OffsetSink, NULL); }
 
 		// We then open the newly compacted data store
 		if ((root->dataFile = ILibSimpleDataStore_OpenFile(root->filePath)) != NULL) { root->fileSize = ILibSimpleDataStore_GetPosition(root->dataFile); } else { retVal = 1; }
+	}
+	else
+	{
+		// Probably not enough disk space, go on with the data store as it is
+		util_deletefile(tmp);
+		retVal = 1;
 	}
 
 	free(tmp); // Free the temporary file name
