@@ -6570,7 +6570,8 @@ int MeshAgent_Start(MeshAgentHostContainer *agentHost, int paramLen, char **para
 				{
 				case MeshAgent_Posix_PlatformTypes_BSD:
 					if (agentHost->logUpdate != 0) { ILIBLOGMESSSAGE("SelfUpdate -> Complete... [restarting service]"); }
-					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "service %s onerestart", agentHost->meshServiceName);	// Restart the service
+					// The script waits for daemon(8) to end, and daemon(8) does not end while anything has our stdout/stderr open
+					sprintf_s(ILibScratchPad, sizeof(ILibScratchPad), "service %s onerestart > /dev/null 2>&1", agentHost->meshServiceName);	// Restart the service
 					ignore_result(system(ILibScratchPad));
 					break;
 				case MeshAgent_Posix_PlatformTypes_LAUNCHD:
