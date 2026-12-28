@@ -1945,11 +1945,6 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 					if (module->PendingSend_Head->buffer != NULL && module->PendingSend_Head->bytesSent != module->PendingSend_Head->bufferSize)
 					{
 						bytesSent = (int)send(module->internalSocket, module->PendingSend_Head->buffer + module->PendingSend_Head->bytesSent, module->PendingSend_Head->bufferSize - module->PendingSend_Head->bytesSent, MSG_NOSIGNAL); // Klocwork reports that this could block while holding a lock... This socket has been set to O_NONBLOCK, so that will never happen
-#if defined(_WIN32_WCE) || defined(WIN32)
-						sendError = (bytesSent < 0) ? WSAGetLastError() : 0;
-#else
-						sendError = (bytesSent < 0) ? errno : 0;
-#endif
 						TLSLOG1("  << Draining[%d]: %d >>\n", module->internalSocket, bytesSent);
 
 						if (bytesSent > 0)
@@ -2107,11 +2102,7 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 				}
 			}
 
-			#ifndef MICROSTACK_NOTLS
-			if (bytesSent == -1 && module->ssl == NULL)
-			#else
 			if (bytesSent == -1)
-			#endif
 			{
 				// Error, clean up everything
 				TRY_TO_SEND = 0;
@@ -2126,25 +2117,6 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 					ILibLifeTime_Add(module->LifeTime, socketModule, 0, &ILibAsyncSocket_Disconnect, NULL);
 				}
 			}
-			#ifndef MICROSTACK_NOTLS
-			else if (bytesSent == -1 && module->ssl != NULL)
-			{
-				// bytesSent came from send(), not from an SSL_read()/SSL_write() call, so
-				// SSL_get_error() must not be used here. WSAEWOULDBLOCK/EWOULDBLOCK is
-				// normal backpressure: leave the pending data queued for the next fd_write.
-				TRY_TO_SEND = 0;
-#if defined(_WIN32_WCE) || defined(WIN32)
-				if (sendError != WSAEWOULDBLOCK)
-#elif defined(_POSIX)
-				if (sendError != EWOULDBLOCK)
-#endif
-				{
-					// There was an error sending
-					ILibAsyncSocket_ClearPendingSend(socketModule);
-					ILibLifeTime_Add(module->LifeTime, socketModule, 0, &ILibAsyncSocket_Disconnect, NULL);
-				}
-			}
-			#endif
 		}
 
 
