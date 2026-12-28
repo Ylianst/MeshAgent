@@ -219,6 +219,7 @@ typedef struct MeshAgentHostContainer
 	int forceUpdate;
 	int logUpdate;
 	int fakeUpdate;
+	int updateFailed;
 	int controlChannelDebug;
 	void *coreTimeout;
 	int jsDebugPort;
