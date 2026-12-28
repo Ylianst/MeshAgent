@@ -1711,6 +1711,7 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 	int TriggerSendOK = 0;
 	struct ILibAsyncSocket_SendData *temp;
 	int bytesSent = 0;
+	int sendError = 0;
 	int flags;
 #ifdef WIN32
 	int len;
@@ -1983,11 +1984,16 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 				{
 					BIO_clear_retry_flags(module->writeBio);
 					bytesSent = (int)send(module->internalSocket, module->writeBioBuffer->data, (int)(module->writeBioBuffer->length), MSG_NOSIGNAL); // Klocwork reports that this could block while holding a lock... This socket has been set to O_NONBLOCK, so that will never happen
+#if defined(_WIN32_WCE) || defined(WIN32)
+					sendError = (bytesSent < 0) ? WSAGetLastError() : 0;
+#else
+					sendError = (bytesSent < 0) ? errno : 0;
+#endif
 					TLSLOG1("  << BIOBUFFER[%d] drain: %d of %d bytes >>\n", module->internalSocket, bytesSent, (int)module->writeBioBuffer->length);
 #ifdef WIN32
-					if ((bytesSent > 0 && bytesSent < (int)(module->writeBioBuffer->length)) || (bytesSent < 0 && WSAGetLastError() == WSAEWOULDBLOCK))
+					if ((bytesSent > 0 && bytesSent < (int)(module->writeBioBuffer->length)) || (bytesSent < 0 && sendError == WSAEWOULDBLOCK))
 #else
-					if ((bytesSent > 0 && bytesSent < (int)(module->writeBioBuffer->length)) || (bytesSent < 0 && errno == EWOULDBLOCK))
+					if ((bytesSent > 0 && bytesSent < (int)(module->writeBioBuffer->length)) || (bytesSent < 0 && sendError == EWOULDBLOCK))
 #endif
 					{
 						if (bytesSent > 0) 
@@ -2058,6 +2064,11 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 				{
 					bytesSent = (int)sendto(module->internalSocket, module->PendingSend_Head->buffer + module->PendingSend_Head->bytesSent, module->PendingSend_Head->bufferSize - module->PendingSend_Head->bytesSent, MSG_NOSIGNAL, (struct sockaddr*)&module->PendingSend_Head->remoteAddress, INET_SOCKADDR_LENGTH(module->PendingSend_Head->remoteAddress.sin6_family)); // Klocwork reports that this could block while holding a lock... This socket has been set to O_NONBLOCK, so that will never happen
 				}
+#if defined(_WIN32_WCE) || defined(WIN32)
+				sendError = (bytesSent < 0) ? WSAGetLastError() : 0;
+#else
+				sendError = (bytesSent < 0) ? errno : 0;
+#endif
 
 				if (bytesSent == 0) { TRY_TO_SEND = 0; } //To avoid get stuck in an infinite loop when bytesSent == 0
 
@@ -2091,18 +2102,14 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 				}
 			}
 
-			#ifndef MICROSTACK_NOTLS
-			if (bytesSent == -1 && module->ssl == NULL)
-			#else
 			if (bytesSent == -1)
-			#endif
 			{
 				// Error, clean up everything
 				TRY_TO_SEND = 0;
 #if defined(_WIN32_WCE) || defined(WIN32)
-				if (WSAGetLastError() != WSAEWOULDBLOCK)
+				if (sendError != WSAEWOULDBLOCK)
 #elif defined(_POSIX)
-				if (errno != EWOULDBLOCK)
+				if (sendError != EWOULDBLOCK)
 #endif
 				{
 					// There was an error sending
@@ -2110,20 +2117,6 @@ void ILibAsyncSocket_PostSelect(void* socketModule, int slct, fd_set *readset, f
 					ILibLifeTime_Add(module->LifeTime, socketModule, 0, &ILibAsyncSocket_Disconnect, NULL);
 				}
 			}
-			#ifndef MICROSTACK_NOTLS
-			else if (bytesSent == -1 && module->ssl != NULL)
-			{
-				// OpenSSL returned an error
-				TRY_TO_SEND = 0;
-				int sslerr = SSL_get_error(module->ssl, -1);
-				if (sslerr != SSL_ERROR_WANT_WRITE  && sslerr != SSL_ERROR_WANT_READ)
-				{
-					// There was an error sending
-					ILibAsyncSocket_ClearPendingSend(socketModule);
-					ILibLifeTime_Add(module->LifeTime, socketModule, 0, &ILibAsyncSocket_Disconnect, NULL);
-				}
-			}
-			#endif
 		}
 
 
