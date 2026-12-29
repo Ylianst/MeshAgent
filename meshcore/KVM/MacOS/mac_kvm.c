@@ -98,6 +98,9 @@ int KVM_SEND(char *buffer, int bufferLen)
 
 
 CGDirectDisplayID SCREEN_NUM = 0;
+static volatile int g_selectedDisplay = 0; // 0 = auto (main display), 1..N = 1-based index from CGGetActiveDisplayList
+static double SCREEN_ORIGIN_X = 0.0;
+static double SCREEN_ORIGIN_Y = 0.0;
 int SH_HANDLE = 0;
 int SCREEN_WIDTH = 0;
 int SCREEN_HEIGHT = 0;
@@ -172,6 +175,84 @@ void kvm_send_resolution()
 
 
 	// Write the reply to the pipe.
+	ILibQueue_Lock(g_messageQ);
+	ILibQueue_EnQueue(g_messageQ, buffer);
+	ILibQueue_UnLock(g_messageQ);
+}
+
+static CGDirectDisplayID kvm_pick_display(int *outCount, int *outSelected, CGRect *outBounds)
+{
+	CGDirectDisplayID ids[32];
+	uint32_t count = 0;
+	CGDirectDisplayID mainId = CGMainDisplayID();
+	CGError err = CGGetActiveDisplayList(32, ids, &count);
+	if (err != kCGErrorSuccess || count == 0)
+	{
+		if (outCount) { *outCount = 1; }
+		if (outSelected) { *outSelected = 1; }
+		if (outBounds) { *outBounds = (mainId != 0) ? CGDisplayBounds(mainId) : CGRectZero; }
+		return mainId;
+	}
+	int sel = g_selectedDisplay;
+	if (sel < 1 || sel > (int)count)
+	{
+		sel = 1;
+		for (uint32_t i = 0; i < count; i++)
+		{
+			if (ids[i] == mainId) { sel = (int)i + 1; break; }
+		}
+	}
+	CGDirectDisplayID chosen = ids[sel - 1];
+	if (outCount) { *outCount = (int)count; }
+	if (outSelected) { *outSelected = sel; }
+	if (outBounds) { *outBounds = CGDisplayBounds(chosen); }
+	return chosen;
+}
+
+static int kvm_display_scale(CGDirectDisplayID displayId, int ptW)
+{
+	int scale = 1;
+	CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayId);
+	if (mode != NULL)
+	{
+		size_t pxW = CGDisplayModeGetPixelWidth(mode);
+		if (ptW > 0 && pxW >= (size_t)ptW)
+		{
+			int s = (int)(pxW / (size_t)ptW);
+			if (s >= 1 && s <= 4) { scale = s; }
+		}
+		CGDisplayModeRelease(mode);
+	}
+	return scale;
+}
+
+static void kvm_send_display_list()
+{
+	int count = 0;
+	int selected = 0;
+	kvm_pick_display(&count, &selected, NULL);
+	if (count <= 1)
+	{
+		char *buffer = ILibMemory_SmartAllocate(8);
+		((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_GET_DISPLAYS);
+		((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)8);
+		((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)0);
+		((unsigned short*)buffer)[3] = (unsigned short)htons((unsigned short)0);
+		ILibQueue_Lock(g_messageQ);
+		ILibQueue_EnQueue(g_messageQ, buffer);
+		ILibQueue_UnLock(g_messageQ);
+		return;
+	}
+	int total = 8 + (count * 2);
+	char *buffer = ILibMemory_SmartAllocate(total);
+	((unsigned short*)buffer)[0] = (unsigned short)htons((unsigned short)MNG_KVM_GET_DISPLAYS);
+	((unsigned short*)buffer)[1] = (unsigned short)htons((unsigned short)total);
+	((unsigned short*)buffer)[2] = (unsigned short)htons((unsigned short)count);
+	for (int i = 0; i < count; i++)
+	{
+		((unsigned short*)buffer)[3 + i] = (unsigned short)htons((unsigned short)(i + 1));
+	}
+	((unsigned short*)buffer)[3 + count] = (unsigned short)htons((unsigned short)selected);
 	ILibQueue_Lock(g_messageQ);
 	ILibQueue_EnQueue(g_messageQ, buffer);
 	ILibQueue_UnLock(g_messageQ);
@@ -316,17 +397,16 @@ int kvm_init()
 	ILibCriticalLogFilename = "KVMSlave.log";
 	int old_height_count = TILE_HEIGHT_COUNT;
 	
-	SCREEN_NUM = CGMainDisplayID();
-	
-	if (SCREEN_WIDTH > 0)
-	{
-		CGDisplayModeRef mode = CGDisplayCopyDisplayMode(SCREEN_NUM);
-		SCREEN_SCALE = (int) CGDisplayModeGetPixelWidth(mode) / SCREEN_WIDTH;
-		CGDisplayModeRelease(mode);
-	}
-
-	SCREEN_HEIGHT = CGDisplayPixelsHigh(SCREEN_NUM) * SCREEN_SCALE;
-	SCREEN_WIDTH = CGDisplayPixelsWide(SCREEN_NUM) * SCREEN_SCALE;
+	CGRect dispBounds = CGRectZero;
+	SCREEN_NUM = kvm_pick_display(NULL, NULL, &dispBounds);
+	SCREEN_ORIGIN_X = dispBounds.origin.x;
+	SCREEN_ORIGIN_Y = dispBounds.origin.y;
+	int ptW = (int)CGDisplayPixelsWide(SCREEN_NUM);
+	int ptH = (int)CGDisplayPixelsHigh(SCREEN_NUM);
+	SCREEN_SCALE = kvm_display_scale(SCREEN_NUM, ptW);
+	SCREEN_SCALE_SET = 1;
+	SCREEN_WIDTH = ptW * SCREEN_SCALE;
+	SCREEN_HEIGHT = ptH * SCREEN_SCALE;
 	// Some magic numbers.
 	TILE_WIDTH = 32;
 	TILE_HEIGHT = 32;
@@ -339,6 +419,7 @@ int kvm_init()
 	if (SCREEN_HEIGHT % TILE_HEIGHT) { TILE_HEIGHT_COUNT++; }
 	
 	kvm_send_resolution();
+	kvm_send_display_list();
 	reset_tile_info(old_height_count);
 	
 	unsigned char *buffer = ILibMemory_SmartAllocate(5);
@@ -393,13 +474,13 @@ int kvm_server_inputdata(char* block, int blocklen)
 			// Same as above — process mouse locally in -kvmagent mode.
 			if (size == 10 || size == 12)
 			{
-				x = ((int)ntohs(((unsigned short*)(block))[3])) / SCREEN_SCALE;
-				y = ((int)ntohs(((unsigned short*)(block))[4])) / SCREEN_SCALE;
+				int sc = SCREEN_SCALE > 0 ? SCREEN_SCALE : 1;
+				x = ((int)ntohs(((unsigned short*)(block))[3])) / sc;
+				y = ((int)ntohs(((unsigned short*)(block))[4])) / sc;
 				
 				if (size == 12) w = ((short)ntohs(((short*)(block))[5]));
 				
-				//printf("x:%d, y:%d, b:%d, w:%d\n", x, y, block[5], w);
-				MouseAction(x, y, (int)(unsigned char)(block[5]), w);
+				MouseAction(SCREEN_ORIGIN_X + x, SCREEN_ORIGIN_Y + y, (int)(unsigned char)(block[5]), w);
 			}
 			break;
 		}
@@ -413,6 +494,7 @@ int kvm_server_inputdata(char* block, int blocklen)
 		case MNG_KVM_REFRESH: // Refresh
 		{
 			kvm_send_resolution();
+			kvm_send_display_list();
 
 			int row, col;
 			if (size != 4) break;
@@ -440,6 +522,19 @@ int kvm_server_inputdata(char* block, int blocklen)
 		{
 			//int fr = ((int)ntohs(((unsigned short*)(block))[2]));
 			//if (fr > 20 && fr < 2000) FRAME_RATE_TIMER = fr;
+			break;
+		}
+		case MNG_KVM_GET_DISPLAYS:
+		{
+			kvm_send_display_list();
+			break;
+		}
+		case MNG_KVM_SET_DISPLAY:
+		{
+			if (size < 6) break;
+			unsigned short sel = (unsigned short)ntohs(((unsigned short*)(block + 4))[0]);
+			if (sel == 65535) { g_selectedDisplay = 0; }
+			else if (sel >= 1 && sel <= 32) { g_selectedDisplay = (int)sel; }
 			break;
 		}
 	}
@@ -707,23 +802,15 @@ void* kvm_server_mainloop(void* param)
 			}
 		}
 
-		screen_num = CGMainDisplayID();
+		screen_num = (int)kvm_pick_display(NULL, NULL, NULL);
 
 		if (screen_num == 0) { g_shutdown = 1; senddebug(-2); break; }
 		
-		if (SCREEN_SCALE_SET == 0)
-		{
-			CGDisplayModeRef mode = CGDisplayCopyDisplayMode(screen_num);
-			if (SCREEN_WIDTH > 0 && SCREEN_SCALE < (int) CGDisplayModeGetPixelWidth(mode) / SCREEN_WIDTH)
-			{
-				SCREEN_SCALE = (int) CGDisplayModeGetPixelWidth(mode) / SCREEN_WIDTH;
-				SCREEN_SCALE_SET = 1;
-			}			 
-			CGDisplayModeRelease(mode);
-		}
-		
-		screen_height = CGDisplayPixelsHigh(screen_num) * SCREEN_SCALE;
-		screen_width = CGDisplayPixelsWide(screen_num) * SCREEN_SCALE;
+		int loopPtW = (int)CGDisplayPixelsWide((CGDirectDisplayID)screen_num);
+		int loopPtH = (int)CGDisplayPixelsHigh((CGDirectDisplayID)screen_num);
+		int loopScale = kvm_display_scale((CGDirectDisplayID)screen_num, loopPtW);
+		screen_height = loopPtH * loopScale;
+		screen_width = loopPtW * loopScale;
 		
 		if ((SCREEN_HEIGHT != screen_height || (SCREEN_WIDTH != screen_width) || SCREEN_NUM != screen_num)) 
 		{
