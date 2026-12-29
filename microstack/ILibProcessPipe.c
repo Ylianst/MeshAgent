@@ -35,6 +35,12 @@ limitations under the License.
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <grp.h>
+#include <pwd.h>
+#include <sys/syscall.h>
+#endif
 #if !defined( __APPLE__) && !defined(_FREEBSD)
 	#include <pty.h>
 #else
@@ -682,6 +688,56 @@ static pid_t ILibProcessPipe_ForkPTY_BSD(int *amaster, struct termios *termp, st
 #define forkpty(amaster, name, termp, winp) ILibProcessPipe_ForkPTY_BSD(amaster, termp, winp)
 #endif
 
+#if defined(__linux__)
+// Look up the primary group and all groups of a user. This allocates memory, so it has to happen before vfork().
+// Returns NULL on failure, otherwise the caller frees the result. gid and count are only set on success.
+static gid_t* ILibProcessPipe_GetUserGroups(uid_t uid, gid_t *gid, int *count)
+{
+	struct passwd pwd, *pw = NULL;
+	size_t bufferLen = 1024;
+	char *buffer = NULL, *tmp;
+	gid_t *groups = NULL, *tmpGroups;
+	int capacity = 32, found, err;
+
+	do
+	{
+		bufferLen *= 2;
+		if ((tmp = (char*)realloc(buffer, bufferLen)) == NULL) { free(buffer); return(NULL); }
+		buffer = tmp;
+		err = getpwuid_r(uid, &pwd, buffer, bufferLen, &pw);
+	} while (err == EINTR || (err == ERANGE && bufferLen < 1024 * 1024));
+
+	while (err == 0 && pw != NULL && capacity <= 65536) // NGROUPS_MAX
+	{
+		if ((tmpGroups = (gid_t*)realloc(groups, capacity * sizeof(gid_t))) == NULL) { break; }
+		groups = tmpGroups;
+		found = capacity;
+		if (getgrouplist(pw->pw_name, pw->pw_gid, groups, &found) >= 0)
+		{
+			*gid = pw->pw_gid;
+			*count = found;
+			free(buffer);
+			return(groups);
+		}
+		capacity *= 2;
+	}
+	free(groups);
+	free(buffer);
+	return(NULL);
+}
+
+// Called in the child. The libc wrappers would also try to change the threads of the parent, whose memory a vfork() child
+// shares, so use the system calls. 32-bit platforms have separate calls for 32-bit IDs.
+static int ILibProcessPipe_SwitchUser(uid_t uid, gid_t gid, const gid_t *groups, int count)
+{
+#ifdef SYS_setuid32
+	return(syscall(SYS_setgroups32, (size_t)count, groups) == 0 && syscall(SYS_setgid32, gid) == 0 && syscall(SYS_setuid32, uid) == 0 ? 0 : -1);
+#else
+	return(syscall(SYS_setgroups, (size_t)count, groups) == 0 && syscall(SYS_setgid, gid) == 0 && syscall(SYS_setuid, uid) == 0 ? 0 : -1);
+#endif
+}
+#endif
+
 ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_Manager pipeManager, char* target, char* const* parameters, ILibProcessPipe_SpawnTypes spawnType, void *sid, void *envvars, int extraMemorySize)
 {
 	ILibProcessPipe_Process_Object* retVal = NULL;
@@ -743,6 +799,15 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 	saAttr.lpSecurityDescriptor = NULL;
 #else
 	pid_t pid;
+	int UID = (int)(uint64_t)(ILibPtrCAST)sid;
+#if defined(__linux__)
+	// An agent that already runs as this user neither needs to switch nor is allowed to
+	int switchUser = (UID != -1 && UID != 0 && ((uid_t)UID != getuid() || (uid_t)UID != geteuid()));
+	// If the lookup fails, the child still runs as the user, with nogroup as its only group. The scripts do not expect a failed start.
+	gid_t userGid = 65534; // nogroup, the usual ID on Linux
+	int userGroupCount = 0;
+	gid_t *userGroups = switchUser != 0 ? ILibProcessPipe_GetUserGroups((uid_t)UID, &userGid, &userGroupCount) : NULL;
+#endif
 #endif
 
 	retVal = (ILibProcessPipe_Process_Object*)ILibMemory_SmartAllocate(sizeof(ILibProcessPipe_Process_Object));
@@ -834,7 +899,6 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 	if (token != NULL) { CloseHandle(token); token = NULL; }
 	if (userToken != NULL) { CloseHandle(userToken); userToken = NULL; }
 #else
-	int UID = (int)(uint64_t)(ILibPtrCAST)sid;
 	sigset_t sset;
 	sigset_t *set = NULL;
 	char **vars = NULL;
@@ -952,6 +1016,9 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 			ILibProcessPipe_FreePipe(retVal->stdIn);
 		}
 		ILibMemory_Free(vars);
+#if defined(__linux__)
+		free(userGroups);
+#endif
 		ILibMemory_Free(retVal);
 		return(NULL);
 	}
@@ -1009,7 +1076,12 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 			// is unreachable, breaking screen capture.
 			ILibProcessPipe_JoinUserAuditSession_OSX((uid_t)UID);
 #endif
+#if defined(__linux__)
+			// setuid() alone does not change the groups. Do not start the program if the switch fails
+			if (switchUser != 0 && ILibProcessPipe_SwitchUser((uid_t)UID, userGid, userGroups, userGroupCount) != 0) { _exit(1); }
+#else
 			ignore_result(setuid((uid_t)UID));
+#endif
 		}
 		if (needSetSid != 0)
 		{
@@ -1038,6 +1110,9 @@ ILibProcessPipe_Process ILibProcessPipe_Manager_SpawnProcessEx4(ILibProcessPipe_
 	}
 	retVal->PID = pid;
 	ILibMemory_Free(vars);
+#if defined(__linux__)
+	free(userGroups);
+#endif
 #endif
 	return retVal;
 }
