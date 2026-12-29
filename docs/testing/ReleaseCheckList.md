@@ -32,6 +32,14 @@ no-weak-ssl-ciphers no-srp no-psk no-comp no-zlib no-zlib-dynamic no-threads no-
 A special note for macOS... When compiling OpenSSL for macOS for Intel Silicon, it is important that you modify the makefile after running **./Configure** to add the following
 to the CFLAGS: **-mmacosx-version-min=10.5**. This will insure that the static library will be compatible with older macOS releases.
 
+The Windows projects for Visual Studio 2022 link OpenSSL 3.5 instead. Build it once per platform before you open the solution. This needs a native Windows Perl, for example Strawberry Perl:
+
+```bash
+powershell -ExecutionPolicy Bypass -File openssl\build-windows.ps1 -Platform x64
+```
+
+The script downloads the OpenSSL release it names, checks its SHA-256, and puts the headers and libraries in `openssl\3.5\<Platform>`. To update OpenSSL, change the version and the hash in the script.
+
 ### Getting ready to test
 1. Prior to testing the Mesh Agent release candidate, you should pull the latest MeshCentral from GIT, as we'll be needing to use some
 things from MeshCentral for testing. This folder should be separate from your actual MeshCentral server, as it will be used as a Test Server.
