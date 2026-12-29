@@ -22,6 +22,16 @@ jobs:
     - uses: actions/checkout@v7
     - name: Setup Visual Studio
       uses: microsoft/setup-msbuild@v3
+    - name: Restore OpenSSL
+      id: openssl
+      uses: actions/cache@v6
+      with:
+        path: openssl/3.5
+        key: openssl-windows-${{ matrix.platform }}-${{ hashFiles('openssl/build-windows.ps1') }}
+    - name: Build OpenSSL
+      if: steps.openssl.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: ./openssl/build-windows.ps1 -Platform ${{ matrix.platform }}
     - name: Build ${{ matrix.platform }}
       run: msbuild MeshAgent-2022.sln /p:Configuration=Release /p:Platform=${{ matrix.platform }}
     - name: Upload ${{ matrix.platform }} artifacts

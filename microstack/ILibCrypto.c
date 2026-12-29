@@ -34,6 +34,9 @@ limitations under the License.
 #include <openssl/rand.h>
 #include <openssl/err.h>
 #include <openssl/hmac.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/provider.h>
+#endif
 #if defined(_POSIX) || defined(__APPLE__)
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1087,6 +1090,20 @@ int __fastcall util_from_p12(char* data, int datalen, char* password, struct uti
 	cert->pkey = NULL;
 	p12 = d2i_PKCS12(&p12, (const unsigned char**)&data, datalen);
 	r = PKCS12_parse(p12, password, &(cert->pkey), &(cert->x509), NULL);
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	if (r == 0 && p12 != NULL)
+	{
+		// OpenSSL 1.1.1 encrypted the certificate with RC2-40, which OpenSSL 3 only has in the legacy provider.
+		// Without it, an agent that was updated could not read its own certificate and would come back with a new NodeID.
+		OSSL_PROVIDER *legacy = OSSL_PROVIDER_try_load(NULL, "legacy", 1);
+		if (legacy != NULL)
+		{
+			ERR_clear_error();
+			r = PKCS12_parse(p12, password, &(cert->pkey), &(cert->x509), NULL);
+			OSSL_PROVIDER_unload(legacy);
+		}
+	}
+#endif
 	PKCS12_free(p12);
 	return r;
 }
@@ -1120,7 +1137,9 @@ int __fastcall util_mkCertEx(struct util_cert *rootcert, struct util_cert* cert,
 	char nameStr[(UTIL_SHA384_HASHSIZE * 2) + 2];
 	BIGNUM *oBigNbr;
 
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
 	CRYPTO_mem_ctrl(CRYPTO_MEM_CHECK_ON);
+#endif
 
 	if (initialcert != NULL)
 	{

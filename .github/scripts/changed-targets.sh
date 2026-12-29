@@ -16,7 +16,7 @@ LINUX_KVM=(meshcore/KVM/Linux/ lib-jpeg-turbo/linux/ lib-jpeg-turbo/includes/)
 FREEBSD=(makefile openssl/libstatic/bsd/freebsd_x86-64/ .github/workflows/freebsd-build.yml .github/scripts/fetch-freebsd-sysroot.sh .github/scripts/freebsd-)
 OPENBSD=(makefile openssl/1.1.1w/include/ openssl/1.1.1w/openbsd-x86_64/ .github/workflows/openbsd-build.yml .github/scripts/fetch-openbsd-sysroot.sh .github/scripts/openbsd-)
 MAC=(makefile openssl/libstatic/macos/ lib-jpeg-turbo/macos/ lib-jpeg-turbo/includes/ meshcore/KVM/MacOS/ meshcore/KVM/Linux/linux_compression .github/workflows/mac-build.yml)
-WINDOWS=(MeshAgent-2022.sln meshservice/ meshcore/KVM/Windows/ meshcore/wincrypto openssl/libstatic/lib .github/workflows/windows-build.yml)
+WINDOWS=(MeshAgent-2022.sln meshservice/ meshcore/KVM/Windows/ meshcore/wincrypto openssl/build-windows.ps1 .github/workflows/windows-build.yml)
 
 # --no-renames lists a moved file under its old and its new path, so moving a file out of a watched folder still counts.
 all=false

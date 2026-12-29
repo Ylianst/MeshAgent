@@ -345,3 +345,6 @@ meshservice/MeshService.rc
 # compiled builds: meshagent_<arch>, DEBUG_meshagent_<arch>
 /meshagent_*
 /DEBUG_meshagent_*
+
+# Built by openssl/build-windows.ps1
+/openssl/3.5/
