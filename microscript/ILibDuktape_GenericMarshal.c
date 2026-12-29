@@ -2158,39 +2158,40 @@ void* ILibDuktape_GlobalGenericCallback_Process(int numParms, ...)
 	return(retVal);
 }
 
-PTRSIZE ILibDuktape_GlobalGenericCallback0()
+// 32-bit windows expects a callback to remove its own arguments from the stack, so these have to be __stdcall there
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback0()
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(0);
 }
-PTRSIZE ILibDuktape_GlobalGenericCallback1(PTRSIZE v1)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback1(PTRSIZE v1)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(1, v1);
 }										 
-PTRSIZE ILibDuktape_GlobalGenericCallback2(PTRSIZE v1, PTRSIZE v2)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback2(PTRSIZE v1, PTRSIZE v2)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(2, v1, v2);
 }										  
-PTRSIZE ILibDuktape_GlobalGenericCallback3(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback3(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(3, v1, v2, v3);
 }										 
-PTRSIZE ILibDuktape_GlobalGenericCallback4(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback4(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(4, v1, v2, v3, v4);
 }										  
-PTRSIZE ILibDuktape_GlobalGenericCallback5(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback5(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(5, v1, v2, v3, v4, v5);
 }										 
-PTRSIZE ILibDuktape_GlobalGenericCallback6(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback6(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(6, v1, v2, v3, v4, v5, v6);
 }										  
-PTRSIZE ILibDuktape_GlobalGenericCallback7(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6, PTRSIZE v7)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback7(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6, PTRSIZE v7)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(7, v1, v2, v3, v4, v5, v6, v7);
 }										  
-PTRSIZE ILibDuktape_GlobalGenericCallback8(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6, PTRSIZE v7, PTRSIZE v8)
+PTRSIZE APICALLTYPE ILibDuktape_GlobalGenericCallback8(PTRSIZE v1, PTRSIZE v2, PTRSIZE v3, PTRSIZE v4, PTRSIZE v5, PTRSIZE v6, PTRSIZE v7, PTRSIZE v8)
 {
 	return (PTRSIZE)ILibDuktape_GlobalGenericCallback_Process(8, v1, v2, v3, v4, v5, v6, v7, v8);
 }
