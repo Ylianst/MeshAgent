@@ -464,7 +464,7 @@ void ILibWrapper_WebRTC_InitializeCrypto(ILibWrapper_WebRTC_ConnectionFactoryStr
 	{
 		// Init Certs
 		// Browsers reject a certificate whose key usage leaves out digitalSignature, like the agent's root certificate.
-		if (tls != NULL && tls->x509 != NULL && (X509_get_key_usage(tls->x509) & KU_DIGITAL_SIGNATURE) == 0) { tls = NULL; }
+		if (tls != NULL && (tls->x509 == NULL || (X509_get_key_usage(tls->x509) & KU_DIGITAL_SIGNATURE) == 0)) { tls = NULL; }
 		if (tls == NULL)
 		{
 			util_mkCertEx(NULL, &(factory->cert), 2048, 10000, "localhost", CERTIFICATE_ROOT, NULL, 1);
