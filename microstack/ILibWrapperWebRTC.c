@@ -1005,8 +1005,9 @@ void ILibWrapper_WebRTC_ConnectionFactory_PerformSTUN(ILibWrapper_WebRTC_Connect
 }
 int ILibWrapper_WebRTC_PerformStunEx(ILibWrapper_WebRTC_ConnectionStruct *connection, int MappingDetection)
 {
-	int i,delimiter;
-	struct sockaddr_in6 stunServer;
+	int i,delimiter,addressCount,a;
+	struct sockaddr_in6 addresses[16];
+	struct sockaddr_in *stunServer;
 	unsigned short port;
 	char temp[255];
 	char *host;
@@ -1030,31 +1031,30 @@ int ILibWrapper_WebRTC_PerformStunEx(ILibWrapper_WebRTC_ConnectionStruct *connec
 				host = connection->stunServerList[i];
 				port = 3478;
 			}
-			if(ILibResolve(host, "http", &stunServer)==0)
+			// The STUN client is IPv4 only, and an IPv6 address can come first in the list
+			stunServer = NULL;
+			addressCount = ILibResolveEx3(host, "http", addresses, (int)(sizeof(addresses) / sizeof(addresses[0])));
+			for(a=0;a<addressCount && stunServer==NULL;++a)
 			{
-				switch(stunServer.sin6_family)
-				{
-					case AF_INET:
-						((struct sockaddr_in*)&stunServer)->sin_port = htons(port);
-						break;
-					case AF_INET6:
-						stunServer.sin6_port = htons(port);
-						break;
-				}
+				if(addresses[a].sin6_family == AF_INET) { stunServer = (struct sockaddr_in*)&(addresses[a]); }
+			}
+			if(stunServer != NULL)
+			{
+				stunServer->sin_port = htons(port);
 				connection->stunIndex = i;
 				if(MappingDetection == 0)
 				{
-					ILibStunClient_PerformStun(connection->mFactory->mStunModule, (struct sockaddr_in*)&stunServer, connection);
+					ILibStunClient_PerformStun(connection->mFactory->mStunModule, stunServer, connection);
 				}
 				else
 				{
-					ILibStunClient_PerformNATBehaviorDiscovery(connection->mFactory->mStunModule, (struct sockaddr_in*)&stunServer, connection);
+					ILibStunClient_PerformNATBehaviorDiscovery(connection->mFactory->mStunModule, stunServer, connection);
 				}
 				break;
 			}
 			else
 			{
-				connection->stunServerFlags[i] = 2; // Could not resolve, so skip, and use another server
+				connection->stunServerFlags[i] = 2; // Could not resolve to an IPv4 address, so skip, and use another server
 			}
 		}
 		return(i<connection->stunServerListLength?0:1);
