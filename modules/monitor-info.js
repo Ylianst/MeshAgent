@@ -956,7 +956,7 @@ function workspaceSetup(oldV)
     v._DescriptorEvent.on('readset', function (fd)
     {
         var XE = require('_GenericMarshal').CreateVariable(1024);
-        while (this._display._X11.XPending(this._display).Val)
+        while (this._display && this._display._X11.XPending(this._display).Val)
         {
             this._display._X11.XNextEventSync(this._display, XE);
             switch (XE.Deref(0, 4).toBuffer().readUInt32LE())
@@ -1004,6 +1004,18 @@ function addWorkspaceHandler(v,X11)
         {
             throw ('Error fetching current workspace');
         }
+    }
+    v.close = function close()
+    {
+        if (this._setup)
+        {
+            // Its finalizer would close it again, and its event can still be dispatched when both displays were signaled
+            this._v2.removeAllListeners('~');
+            this._v2._DescriptorEvent._display = null;
+            require('DescriptorEvents').removeDescriptor(this._X11.XConnectionNumber(this._v2).Val, { readset: true });
+            this._X11.XCloseDisplay(this._v2);
+        }
+        this._X11.XCloseDisplay(this);
     }
 }
 

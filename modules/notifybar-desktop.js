@@ -568,13 +568,19 @@ function x_notifybar_check(title)
 
 function x_notifybar(title)
 {
-    ret = { _ObjectID: 'notifybar-desktop.X', title: title, _windows: [], _promise: require('monitor-info').getInfo(), monitors: [], workspaces: {} };
+    var ret = { _ObjectID: 'notifybar-desktop.X', title: title, _windows: [], _promise: require('monitor-info').getInfo(), monitors: [], workspaces: {} };
 
     ret._promise.notifybar = ret;
     require('events').EventEmitter.call(ret, true)
         .createEvent('close')
         .addMethod('close', function close()
         {
+            if (this.monitors.length == 0) { return; }
+            var display = this.monitors[0].display;
+            this.monitors = [];
+            this._windows = [];
+            require('DescriptorEvents').removeDescriptor(require('monitor-info')._X11.XConnectionNumber(display).Val, { readset: true });
+            display.close(); // This destroys the windows too
         });
 
     ret._promise.createBars = function (m)
@@ -620,7 +626,8 @@ function x_notifybar(title)
             this.notifybar._windows.peek().DescriptorEvent.on('readset', function (fd)
             {
                 var XE = require('_GenericMarshal').CreateVariable(1024);
-                while (require('monitor-info')._X11.XPending(this._display).Val)
+                // Every window has this handler, and the one before may have closed the display
+                while (this.ret._windows.length > 0 && require('monitor-info')._X11.XPending(this._display).Val)
                 {
                     require('monitor-info')._X11.XNextEventSync(this._display, XE);
                     if (XE.Deref(0, 4).toBuffer().readUInt32LE() == ClientMessage)
@@ -628,10 +635,8 @@ function x_notifybar(title)
                         var clientType = XE.Deref(require('_GenericMarshal').PointerSize == 8 ? 56 : 28, 4).toBuffer().readUInt32LE();
                         if (clientType == this.atom)
                         {
-                            require('DescriptorEvents').removeDescriptor(fd);
-                            require('monitor-info')._X11.XCloseDisplay(this._display);
-                            ret.emit('close');
-                            ret._windows.clear();
+                            this.ret.close();
+                            this.ret.emit('close');
                             break;
                         }
                     }
