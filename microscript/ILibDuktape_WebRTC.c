@@ -568,6 +568,21 @@ void ILibDuktape_WebRTC_Connection_DebugHook(ILibDuktape_EventEmitter *sender, c
 	}
 }
 #endif
+// The factory gets its certificate with its first connection: scripts load this module at startup, and
+// generating a key there would slow down every agent, also those that never use WebRTC.
+void ILibDuktape_WebRTC_InitCrypto(duk_context *ctx, ILibWrapper_WebRTC_ConnectionFactory factory)
+{
+	struct util_cert *rtcert = NULL;
+
+	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
+	{
+		// We can use the Agent Cert
+		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
+	}
+	duk_pop(ctx);												// ...
+
+	ILibWrapper_WebRTC_ConnectionFactory_InitCrypto(factory, rtcert); // Does nothing if there already is one
+}
 duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 {
 	ILibWebRTC_Duktape_Handlers *ptrs;
@@ -576,6 +591,7 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 	duk_push_this(ctx);																// [factory]
 	duk_get_prop_string(ctx, -1, ILibDuktape_WebRTC_ConnectionFactoryPtr);
 	factory = (ILibWrapper_WebRTC_ConnectionFactory)duk_get_pointer(ctx, -1);
+	ILibDuktape_WebRTC_InitCrypto(ctx, factory);
 
 	duk_push_object(ctx);															// [factory][connection]
 	ILibDuktape_WriteID(ctx, "webRTC.peerConnection");
@@ -635,18 +651,10 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 duk_ret_t ILibDuktape_WebRTC_newFactory(duk_context *ctx)
 {
 	ILibWrapper_WebRTC_ConnectionFactory factory;
-	struct util_cert *rtcert = NULL;
-
-	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
-	{
-		// We can use the Agent Cert
-		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
-	}
-	duk_pop(ctx);												// ...
 
 	duk_push_object(ctx);																// [factory]
 	ILibDuktape_WriteID(ctx, "webRTC");
-	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(duk_ctx_chain(ctx), 0, rtcert);
+	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(duk_ctx_chain(ctx), 0, ILibWebWrapperWebRTC_ConnectionFactory_INIT_CRYPTO_LATER);
 	duk_push_pointer(ctx, factory);														// [factory][ptr]
 	duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_ConnectionFactoryPtr);				// [factory]
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);
@@ -657,18 +665,10 @@ duk_ret_t ILibDuktape_WebRTC_newFactory(duk_context *ctx)
 void ILibDuktape_WebRTC_Push(duk_context *ctx, void *chain)
 {
 	ILibWrapper_WebRTC_ConnectionFactory factory;
-	struct util_cert *rtcert = NULL;
-
-	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
-	{
-		// We can use the Agent Cert
-		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
-	}
-	duk_pop(ctx);												// ...
 
 	duk_push_object(ctx);																// [factory]
 	ILibDuktape_WriteID(ctx, "webRTC");
-	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(chain, 0, rtcert);
+	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(chain, 0, ILibWebWrapperWebRTC_ConnectionFactory_INIT_CRYPTO_LATER);
 	duk_push_pointer(ctx, factory);														// [factory][ptr]
 	duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_ConnectionFactoryPtr);				// [factory]
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);
