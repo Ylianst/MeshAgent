@@ -432,6 +432,40 @@ duk_ret_t ILibDuktape_WebRTC_setOffer(duk_context *ctx)
 	}
 	return 1;
 }
+#define ILibDuktape_WebRTC_MaxStunServers 8
+#define ILibDuktape_WebRTC_StunServersSet "\xFF_WebRTC_StunServersSet"
+
+// setStunServers(['host:port', ...]): STUN servers for this connection. Call once, before setOffer().
+// setOffer() then still answers at once with the host candidates; each public address found later
+// is emitted as a 'candidate' event, for the caller to pass to the other peer.
+duk_ret_t ILibDuktape_WebRTC_setStunServers(duk_context *ctx)
+{
+	ILibWrapper_WebRTC_Connection connection = ILibDuktape_WebRTC_Native_GetConnection(ctx);
+	char *servers[ILibDuktape_WebRTC_MaxStunServers];
+	int count = 0;
+	duk_uarridx_t i, len;
+
+	if (!duk_is_array(ctx, 0)) { return(ILibDuktape_Error(ctx, "webrtc.connection.setStunServers(): Expected an array of 'host:port' strings")); }
+
+	duk_push_this(ctx);																// [this]
+	if (duk_has_prop_string(ctx, -1, ILibDuktape_WebRTC_StunServersSet)) { return(ILibDuktape_Error(ctx, "webrtc.connection.setStunServers(): Already set")); }
+
+	len = (duk_uarridx_t)duk_get_length(ctx, 0);
+	for (i = 0; i < len && count < ILibDuktape_WebRTC_MaxStunServers; ++i)
+	{
+		duk_get_prop_index(ctx, 0, i);												// [this][server]
+		if (duk_is_string(ctx, -1)) { servers[count++] = (char*)duk_get_string(ctx, -1); }
+		duk_pop(ctx);																// [this]
+	}
+	if (count > 0)
+	{
+		// The strings stay reachable from argument 0 until SetStunServers copies them.
+		ILibWrapper_WebRTC_Connection_SetStunServers(connection, servers, count);
+		duk_push_true(ctx);
+		duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_StunServersSet);
+	}
+	return 0;
+}
 void ILibDuktape_WebRTC_DataChannel_OnAck(struct ILibWrapper_WebRTC_DataChannel* dataChannel)
 {
 	ILibDuktape_WebRTC_DataChannel *ptrs = (ILibDuktape_WebRTC_DataChannel*)dataChannel->userData;
@@ -534,6 +568,21 @@ void ILibDuktape_WebRTC_Connection_DebugHook(ILibDuktape_EventEmitter *sender, c
 	}
 }
 #endif
+// The factory gets its certificate with its first connection: scripts load this module at startup, and
+// generating a key there would slow down every agent, also those that never use WebRTC.
+void ILibDuktape_WebRTC_InitCrypto(duk_context *ctx, ILibWrapper_WebRTC_ConnectionFactory factory)
+{
+	struct util_cert *rtcert = NULL;
+
+	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
+	{
+		// We can use the Agent Cert
+		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
+	}
+	duk_pop(ctx);												// ...
+
+	ILibWrapper_WebRTC_ConnectionFactory_InitCrypto(factory, rtcert); // Does nothing if there already is one
+}
 duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 {
 	ILibWebRTC_Duktape_Handlers *ptrs;
@@ -542,6 +591,7 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 	duk_push_this(ctx);																// [factory]
 	duk_get_prop_string(ctx, -1, ILibDuktape_WebRTC_ConnectionFactoryPtr);
 	factory = (ILibWrapper_WebRTC_ConnectionFactory)duk_get_pointer(ctx, -1);
+	ILibDuktape_WebRTC_InitCrypto(ctx, factory);
 
 	duk_push_object(ctx);															// [factory][connection]
 	ILibDuktape_WriteID(ctx, "webRTC.peerConnection");
@@ -590,6 +640,7 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 
 	ILibDuktape_CreateInstanceMethod(ctx, "generateOffer", ILibDuktape_WebRTC_generateOffer, DUK_VARARGS);
 	ILibDuktape_CreateInstanceMethod(ctx, "setOffer", ILibDuktape_WebRTC_setOffer, DUK_VARARGS);
+	ILibDuktape_CreateInstanceMethod(ctx, "setStunServers", ILibDuktape_WebRTC_setStunServers, 1);
 	ILibDuktape_CreateInstanceMethod(ctx, "createDataChannel", ILibDuktape_WebRTC_createDataChannel, DUK_VARARGS);
 	ILibDuktape_CreateInstanceMethod(ctx, "closeDataChannels", ILibDuktape_WebRTC_closeDataChannels, 0);
 	ILibDuktape_CreateInstanceMethod(ctx, "addRemoteCandidate", ILibDuktape_WebRTC_addRemoteCandidate, 1);
@@ -600,18 +651,10 @@ duk_ret_t ILibDuktape_WebRTC_CreateConnection(duk_context *ctx)
 duk_ret_t ILibDuktape_WebRTC_newFactory(duk_context *ctx)
 {
 	ILibWrapper_WebRTC_ConnectionFactory factory;
-	struct util_cert *rtcert = NULL;
-
-	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
-	{
-		// We can use the Agent Cert
-		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
-	}
-	duk_pop(ctx);												// ...
 
 	duk_push_object(ctx);																// [factory]
 	ILibDuktape_WriteID(ctx, "webRTC");
-	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(duk_ctx_chain(ctx), 0, rtcert);
+	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(duk_ctx_chain(ctx), 0, ILibWebWrapperWebRTC_ConnectionFactory_INIT_CRYPTO_LATER);
 	duk_push_pointer(ctx, factory);														// [factory][ptr]
 	duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_ConnectionFactoryPtr);				// [factory]
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);
@@ -622,18 +665,10 @@ duk_ret_t ILibDuktape_WebRTC_newFactory(duk_context *ctx)
 void ILibDuktape_WebRTC_Push(duk_context *ctx, void *chain)
 {
 	ILibWrapper_WebRTC_ConnectionFactory factory;
-	struct util_cert *rtcert = NULL;
-
-	if (duk_peval_string(ctx, "require('MeshAgent');") == 0)	// [MeshAgent]
-	{
-		// We can use the Agent Cert
-		rtcert = (struct util_cert*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_MeshAgent_Cert_Server);
-	}
-	duk_pop(ctx);												// ...
 
 	duk_push_object(ctx);																// [factory]
 	ILibDuktape_WriteID(ctx, "webRTC");
-	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(chain, 0, rtcert);
+	factory = ILibWrapper_WebRTC_ConnectionFactory_CreateConnectionFactory2(chain, 0, ILibWebWrapperWebRTC_ConnectionFactory_INIT_CRYPTO_LATER);
 	duk_push_pointer(ctx, factory);														// [factory][ptr]
 	duk_put_prop_string(ctx, -2, ILibDuktape_WebRTC_ConnectionFactoryPtr);				// [factory]
 	ILibDuktape_CreateFinalizer(ctx, ILibDuktape_WebRTC_ConnectionFactory_Finalizer);

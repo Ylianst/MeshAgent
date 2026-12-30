@@ -73,6 +73,7 @@ void* ILibStunClient_Start(void *Chain, unsigned short LocalPort, ILibStunClient
 SSL_CTX* ILibStunClient_GetSSLCTX(void *StunModule);
 void ILibStunClient_PerformNATBehaviorDiscovery(void* StunModule, struct sockaddr_in* StunServer, void *user);
 void ILibStunClient_PerformStun(void* StunModule, struct sockaddr_in* StunServer, void *user);
+void ILibStunClient_CancelStun(void* StunModule, void *user);
 void ILibStunClient_SendData(void* StunModule, struct sockaddr* target, char* data, int datalen, enum ILibAsyncSocket_MemoryOwnership UserFree);
 int ILibStun_SetIceOffer(void* StunModule, char* iceOffer, int iceOfferLen, char** answer);
 int ILibStun_SetIceOffer2(void *StunModule, char* iceOffer, int iceOfferLen, char *username, int usernameLength, char* password, int passwordLength, char** answer);

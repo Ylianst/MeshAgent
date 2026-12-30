@@ -1169,6 +1169,7 @@ void ILibStun_OnDestroy(void *object)
 	if (obj->turnUsername != NULL) { free(obj->turnUsername); obj->turnUsername = NULL; }
 	if (obj->turnPassword != NULL) { ILibMemory_SecureZero(obj->turnPassword, obj->turnPasswordLength); free(obj->turnPassword); obj->turnPassword = NULL; }
 
+	ILibLifeTime_Remove(obj->Timer, obj); // STUN query timeout
 	ILibLifeTime_Remove(obj->Timer, ILibWebRTC_STUN_TO_PERIODIC_CHECK_TIMER(obj));
 	if (extraClean == 0) return;
 
@@ -6569,7 +6570,8 @@ ILibStunClient_PreviousResults ILibStunClient_CheckPreviousStunResults(ILibStun_
 	ILibStunClient_PreviousResults RetVal = ILibStunClient_PreviousResults_NeverTested;
 
 	ILibLinkedList_Lock(obj->StunUsers);
-	if (obj->State == STUN_STATUS_NOT_TESTED)
+	// A finished query is never reused: the device may have changed networks, or the NAT dropped the mapping.
+	if (obj->State == STUN_STATUS_NOT_TESTED || obj->State == STUN_STATUS_COMPLETE)
 	{
 		memcpy_s(&(obj->StunServer), sizeof(struct sockaddr_in6), StunServer, INET_SOCKADDR_LENGTH(StunServer->sin_family));
 		ILibLinkedList_AddTail(obj->StunUsers, user);
@@ -6579,23 +6581,26 @@ ILibStunClient_PreviousResults ILibStunClient_CheckPreviousStunResults(ILibStun_
 		ILibLifeTime_Add(obj->Timer, obj, ILibStunClient_TIMEOUT, &ILibStun_OnTimeout, NULL);
 		RetVal = ILibStunClient_PreviousResults_NeverTested;
 	}
-	else if (obj->State == STUN_STATUS_COMPLETE)
-	{
-		RetVal = ILibStunClient_PreviousResults_ValidResults;
-	}
 	else
 	{
 		// Add to the UserList, because there is already a STUN in process... We want a piece of that action!
 		ILibLinkedList_AddTail(obj->StunUsers, user);
 	}
 	ILibLinkedList_UnLock(obj->StunUsers);
-
-	if (RetVal == ILibStunClient_PreviousResults_ValidResults)
-	{
-		// STUN was recently completed, so we can just immediately signal the previous results
-		if (obj->OnResult != NULL) { obj->OnResult(obj, obj->StunResult, (struct sockaddr_in*)&(obj->Public), user); }
-	}
 	return RetVal;
+}
+
+//! Forget a user waiting for a Stun result. Must be called before the user object is freed
+/*!
+	\param StunModule Stun Client module
+	\param user Custom user state data passed to PerformStun
+*/
+void ILibStunClient_CancelStun(void* StunModule, void *user)
+{
+	struct ILibStun_Module *obj = (struct ILibStun_Module*)StunModule;
+	ILibLinkedList_Lock(obj->StunUsers);
+	ILibLinkedList_Remove_ByData(obj->StunUsers, user);
+	ILibLinkedList_UnLock(obj->StunUsers);
 }
 
 //! Attempt to determine NAT Type
