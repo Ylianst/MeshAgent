@@ -931,6 +931,7 @@ struct ILibLifeTime
 	void *ObjectList;
 	void *ActiveList;
 	int ObjectCount;
+	int LogOverdueTimer;	// Set by the chain watchdog when it wakes the chain for an overdue timer
 };
 
 typedef struct ILibChain_Link_Hook
@@ -3177,6 +3178,8 @@ void ILibChain_WatchDogStart(void *obj)
 	char msg[4096], err[160];
 	ILibBaseChain *chain = (ILibBaseChain*)obj;
 	unsigned int currentPreCount = 0, lastPreCount = 0, currentPostCount = 0, stuck = 0, recreated = 0, noProgressChecks = 0;
+	unsigned int overduePreCount = 0, overdueChecks = 0;
+	long long timerDueTick;
 #ifdef WIN32
 	DWORD w;
 	unsigned int terr, apcWaitStartPreCount = 0, lastApcWaitCount = 0, apcWaitChecks = 0;
@@ -3283,6 +3286,25 @@ void ILibChain_WatchDogStart(void *obj)
 #endif
 		currentPreCount = chain->PreSelectCount;
 		currentPostCount = chain->PostSelectCount;
+
+		// A chain that stays in one wait while a timer is overdue missed its wake-up, so wake it here.
+		// NextTriggerTick is read without the list lock, because this thread must never wait on a lock.
+		timerDueTick = (chain->Timer != NULL) ? ((struct ILibLifeTime*)chain->Timer)->NextTriggerTick : -1;
+		if (currentPreCount != currentPostCount && currentPreCount == overduePreCount && timerDueTick != -1 && timerDueTick < ILibGetUptime())
+		{
+			if (((unsigned long long)(++overdueChecks) * ILibChain_WATCHDOG_WAKE_MS) >= ILibChain_WATCHDOG_TIMEOUT)
+			{
+				// ILibLifeTime_Check() writes the log line, because ILibCriticalLog() has one buffer for all threads
+				((struct ILibLifeTime*)chain->Timer)->LogOverdueTimer = 1;
+				ILibForceUnBlockChain(chain);
+				overdueChecks = 0;
+			}
+		}
+		else
+		{
+			overduePreCount = currentPreCount;
+			overdueChecks = 0;
+		}
 
 		if (currentPreCount == currentPostCount)	// counters the same: between waits
 		{
@@ -7933,10 +7955,15 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 	long long CurrentTick;
 	struct LifeTimeMonitorData *EVT, *Temp = NULL;
 	struct ILibLifeTime *LifeTimeMonitor = (struct ILibLifeTime*)LifeTimeMonitorObject;
+	int logOverdue;
 
 	UNREFERENCED_PARAMETER( readset );
 	UNREFERENCED_PARAMETER( writeset );
 	UNREFERENCED_PARAMETER( errorset );
+
+	// Cleared before the early return below, so a later check cannot log a timer that was not late
+	logOverdue = LifeTimeMonitor->LogOverdueTimer;
+	LifeTimeMonitor->LogOverdueTimer = 0;
 
 	ILibQueue_Lock(LifeTimeMonitor->DeleteList);
 	while(ILibQueue_GetCount(LifeTimeMonitor->DeleteList) > 0)
@@ -7988,6 +8015,29 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 		}
 	}
 	ILibLinkedList_UnLock(LifeTimeMonitor->ObjectList);
+
+	if (logOverdue != 0)
+	{
+		// The first timer with a due time is the most overdue one, the callbacks without a due time are queued in front of it
+		char overdueMsg[512];
+		void *dueNode = ILibLinkedList_GetNode_Head(EventQueue);
+		while (dueNode != NULL && ((struct LifeTimeMonitorData*)ILibLinkedList_GetDataFromNode(dueNode))->ExpirationTick == 0) { dueNode = ILibLinkedList_GetNextNode(dueNode); }
+		EVT = (struct LifeTimeMonitorData*)(dueNode != NULL ? ILibLinkedList_GetDataFromNode(dueNode) : ILibQueue_PeekQueue(EventQueue));
+		if (EVT == NULL)
+		{
+			ILIBLOGMESSSAGE("Microstack watchdog: woke the event loop for an overdue timer, but no timer was due");
+		}
+		else if (EVT->ExpirationTick == 0)
+		{
+			snprintf(overdueMsg, sizeof(overdueMsg), "Microstack watchdog: woke the event loop with %d callbacks waiting to run, the first was [%s:%u]%s%s", (int)ILibQueue_GetCount(EventQueue), EVT->file, EVT->line, EVT->metadata != NULL ? " " : "", EVT->metadata != NULL ? EVT->metadata : "");
+			ILIBLOGMESSSAGE(overdueMsg);
+		}
+		else
+		{
+			snprintf(overdueMsg, sizeof(overdueMsg), "Microstack watchdog: woke the event loop with %d timers due, the most overdue was [%s:%u]%s%s, %lld seconds late", (int)ILibQueue_GetCount(EventQueue), EVT->file, EVT->line, EVT->metadata != NULL ? " " : "", EVT->metadata != NULL ? EVT->metadata : "", (CurrentTick - EVT->ExpirationTick) / 1000);
+			ILIBLOGMESSSAGE(overdueMsg);
+		}
+	}
 
 	//
 	// Iterate through all the triggers that we need to fire
