@@ -11199,9 +11199,13 @@ int ILibCriticalLog_RotateCount = 1;
 char* ILibCriticalLog (const char* msg, const char* file, int line, int user1, int user2)
 {
 	char timeStamp[32];
+	const char *lastSep;
 	int len = ILibGetLocalTime((char*)timeStamp, (int)sizeof(timeStamp));
 	if (file != NULL)
 	{
+		// Only log the filename
+		if ((lastSep = strrchr(file, '/')) != NULL) { file = lastSep + 1; }
+		if ((lastSep = strrchr(file, '\\')) != NULL) { file = lastSep + 1; }
 		len = sprintf_s(ILibCriticalLogBuffer, sizeof(ILibCriticalLogBuffer), "\r\n[%s] [%s] %s:%d (%d,%d) %s", timeStamp, g_ILibCrashID_HASH !=NULL? g_ILibCrashID_HASH :"", file, line, user1, user2, msg);
 	}
 	else
