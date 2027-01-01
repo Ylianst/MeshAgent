@@ -51,6 +51,7 @@ typedef uintptr_t PTRSIZE;
 #define ILibDuktape_GenericMarshal_GlobalSet			"\xFF_GenericMarshal_GlobalSet"
 #define ILibDuktape_GenericMarshal_GlobalSet_Dispatcher	"\xFF_GenericMArshal_GlobalSet_Dispatcher"
 #define ILibDuktape_GenericMarshal_Variable_AutoFree	"\xFF_GenericMarshal_Variable_AutoFree"
+#define ILibDuktape_GenericMarshal_Variable_PinRecord	"\xFF_GenericMarshal_Variable_PinRecord"
 #define ILibDuktape_GenericMarshal_Variable_Parms		"\xFF_GenericMarshal_Variable_Parms"
 #define ILibDuktape_GenericMarshal_StashTable			"\xFF_GenericMarshal_StashTable"
 #define ILibDuktape_GenericMarshal_GlobalCallback_ThreadID "\xFF_GenericMarshal_ThreadID"
@@ -617,9 +618,67 @@ duk_ret_t ILibDuktape_GenericMarshal_Variable_toBuffer(duk_context *ctx)
 	duk_push_buffer_object(ctx, -1, 0, (duk_size_t)bufferLen, DUK_BUFOBJ_NODEJS_BUFFER);
 	return(1);
 }
+// One per Variable that was ever an argument of an .async() call. It lives outside the Duktape heap, because a worker thread can give
+// its reference back after the heap is gone. The Variable holds one reference, and every async native call in flight holds one.
+typedef struct ILibDuktape_GenericMarshal_PinRecord
+{
+#ifdef WIN32
+	volatile LONG refs;
+#else
+	volatile int refs;
+#endif
+#if !defined(WIN32) && !defined(__ATOMIC_SEQ_CST)
+	ILibSpinLock lock;	// Only for compilers without atomic builtins
+#endif
+	void *ptr;		// The buffer to free with the record, written only on the chain thread, before the Variable's reference is given back
+}ILibDuktape_GenericMarshal_PinRecord;
+
+void ILibDuktape_GenericMarshal_PinRecord_Hold(ILibDuktape_GenericMarshal_PinRecord *pin)
+{
+#ifdef WIN32
+	InterlockedIncrement(&(pin->refs));
+#elif defined(__ATOMIC_SEQ_CST)
+	__atomic_add_fetch(&(pin->refs), 1, __ATOMIC_SEQ_CST);
+#else
+	ILibSpinLock_Lock(&(pin->lock));
+	++pin->refs;
+	ILibSpinLock_UnLock(&(pin->lock));
+#endif
+}
+// Whoever gives back the last reference frees the record, and the buffer that was left in it
+void ILibDuktape_GenericMarshal_PinRecord_Drop(ILibDuktape_GenericMarshal_PinRecord *pin)
+{
+	int left;
+#ifdef WIN32
+	left = (int)InterlockedDecrement(&(pin->refs));
+#elif defined(__ATOMIC_SEQ_CST)
+	left = __atomic_sub_fetch(&(pin->refs), 1, __ATOMIC_SEQ_CST);
+#else
+	ILibSpinLock_Lock(&(pin->lock));
+	left = --pin->refs;
+	ILibSpinLock_UnLock(&(pin->lock));
+#endif
+	if (left != 0) { return; }
+	if (pin->ptr != NULL) { free(pin->ptr); }
+	ILibMemory_Free(pin);
+}
+
 duk_ret_t ILibDuktape_GenericMarshal_Variable_Finalizer(duk_context *ctx)
 {
 	void *ptr = NULL;
+	ILibDuktape_GenericMarshal_PinRecord *pin = (ILibDuktape_GenericMarshal_PinRecord*)Duktape_GetPointerProperty(ctx, 0, ILibDuktape_GenericMarshal_Variable_PinRecord);
+
+	if (pin != NULL)
+	{
+		// The buffer goes to the record and is freed with it, here or by the worker thread whose native call returns last.
+		// At heap destroy the finalizers run in heap order, and a free() here let the kernel write the MSG of a blocked GetMessageW() into freed memory.
+		pin->ptr = Duktape_GetBooleanProperty(ctx, 0, ILibDuktape_GenericMarshal_Variable_AutoFree, 0) ? Duktape_GetPointerProperty(ctx, 0, "_ptr") : NULL;
+		duk_del_prop_string(ctx, 0, ILibDuktape_GenericMarshal_Variable_PinRecord);
+		if (pin->ptr != NULL) { duk_del_prop_string(ctx, 0, "_ptr"); }
+		ILibDuktape_GenericMarshal_PinRecord_Drop(pin);
+		return(0);
+	}
+
 	if (duk_has_prop_string(ctx, 0, "_ptr") && Duktape_GetBooleanProperty(ctx, 0, ILibDuktape_GenericMarshal_Variable_AutoFree, 0))
 	{
 		duk_get_prop_string(ctx, 0, "_ptr");
@@ -715,7 +774,21 @@ duk_ret_t ILibDuktape_GenericMarshal_Variable_Increment(duk_context *ctx)
 	int offset = duk_require_int(ctx, 0);
 	if (duk_is_boolean(ctx, 1) && duk_require_boolean(ctx, 1))
 	{
-		if (isAutoFree != 0) { free(_ptr); }
+		if (isAutoFree != 0)
+		{
+			ILibDuktape_GenericMarshal_PinRecord *pin = (ILibDuktape_GenericMarshal_PinRecord*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_GenericMarshal_Variable_PinRecord);
+			if (pin == NULL)
+			{
+				free(_ptr);
+			}
+			else
+			{
+				// An async native call can still hold the buffer, so it goes to the record, like in the finalizer
+				pin->ptr = _ptr;
+				duk_del_prop_string(ctx, -1, ILibDuktape_GenericMarshal_Variable_PinRecord);
+				ILibDuktape_GenericMarshal_PinRecord_Drop(pin);
+			}
+		}
 		_ptr = (void*)(uintptr_t)duk_require_uint(ctx, 0);
 	}
 	else
@@ -1270,7 +1343,53 @@ typedef struct ILibDuktape_FFI_AsyncData
 	sem_t workAvailable;
 	sem_t workStarted;
 	sem_t workFinished;
+	ILibDuktape_GenericMarshal_PinRecord **pinned;
 }ILibDuktape_FFI_AsyncData;
+
+// Pins every Variable argument of an async call, so a buffer whose Variable is finalized during the native call is freed only after that call has returned.
+// A Deref() child owns no memory, so the record of its "_root" is pinned instead. Returns a NULL terminated list for ILibDuktape_GenericMarshal_AsyncUnpin().
+ILibDuktape_GenericMarshal_PinRecord** ILibDuktape_GenericMarshal_AsyncPin(duk_context *ctx, int parms)
+{
+	int i, n = 0;
+	ILibDuktape_GenericMarshal_PinRecord *pin;
+	ILibDuktape_GenericMarshal_PinRecord **ret = (ILibDuktape_GenericMarshal_PinRecord**)ILibMemory_SmartAllocate((parms + 1) * sizeof(void*));
+
+	for (i = 0; i < parms; ++i)
+	{
+		if (!duk_is_object(ctx, i) || !duk_has_prop_string(ctx, i, ILibDuktape_GenericMarshal_VariableType)) { continue; }
+		duk_dup(ctx, i);																					// [var]
+		if (duk_has_prop_string(ctx, -1, "_root"))
+		{
+			duk_get_prop_string(ctx, -1, "_root");															// [var][root]
+			duk_remove(ctx, -2);																			// [root]
+		}
+		if ((pin = (ILibDuktape_GenericMarshal_PinRecord*)Duktape_GetPointerProperty(ctx, -1, ILibDuktape_GenericMarshal_Variable_PinRecord)) == NULL)
+		{
+			pin = (ILibDuktape_GenericMarshal_PinRecord*)ILibMemory_SmartAllocate(sizeof(ILibDuktape_GenericMarshal_PinRecord));
+			pin->refs = 1;	// The reference of the Variable itself
+#if !defined(WIN32) && !defined(__ATOMIC_SEQ_CST)
+			ILibSpinLock_Init(&(pin->lock));
+#endif
+			duk_push_pointer(ctx, pin);																		// [owner][ptr]
+			duk_put_prop_string(ctx, -2, ILibDuktape_GenericMarshal_Variable_PinRecord);					// [owner]
+		}
+		ILibDuktape_GenericMarshal_PinRecord_Hold(pin);
+		ret[n++] = pin;
+		duk_pop(ctx);																						// ...
+	}
+	return(ret);
+}
+// Called by the thread that made the native call, as soon as that call has returned. It is not done on the chain thread, because nothing is dispatched
+// to a heap that was destroyed in the meantime, and then nobody was left to free a buffer whose Variable had already been finalized.
+// It is a count, because the same Variable can be an argument of two calls that are in flight together.
+void ILibDuktape_GenericMarshal_AsyncUnpin(ILibDuktape_GenericMarshal_PinRecord **pinned)
+{
+	int i;
+	if (pinned == NULL) { return; }
+
+	for (i = 0; pinned[i] != NULL; ++i) { ILibDuktape_GenericMarshal_PinRecord_Drop(pinned[i]); }
+	ILibMemory_Free(pinned);
+}
 
 void ILibDuktape_GenericMarshal_MethodInvokeAsync_ChainDispatch(void *chain, void *user)
 {
@@ -1291,6 +1410,7 @@ void ILibDuktape_GenericMarshal_MethodInvokeAsync_ChainDispatch(void *chain, voi
 void ILibDuktape_GenericMarshal_MethodInvokeAsync_WorkerRunLoop(void *arg)
 {
 	ILibDuktape_FFI_AsyncData *data = (ILibDuktape_FFI_AsyncData*)arg;
+	ILibDuktape_GenericMarshal_PinRecord **pinned;
 	PTRSIZE var[20];
 	int varCount, i;
 
@@ -1309,6 +1429,7 @@ void ILibDuktape_GenericMarshal_MethodInvokeAsync_WorkerRunLoop(void *arg)
 		{
 			var[(data->fptr_redirection == NULL ? i : (i - 1))] = data->vars[i];
 		}
+		pinned = data->pinned; data->pinned = NULL;
 		sem_post(&(data->workStarted));
 
 		if (data->fptr_redirection == NULL)
@@ -1323,6 +1444,7 @@ void ILibDuktape_GenericMarshal_MethodInvokeAsync_WorkerRunLoop(void *arg)
 #ifdef WIN32
 		data->lastError = (DWORD)GetLastError();
 #endif
+		ILibDuktape_GenericMarshal_AsyncUnpin(pinned);	// After GetLastError(), because a free() in here can change it
 		if (ILibMemory_CanaryOK(data))
 		{
 			if (data->waitingForResult == 0)
@@ -1465,6 +1587,7 @@ void __stdcall ILibDuktape_GenericMarshal_MethodInvokeAsync_APC(ULONG_PTR u)
 	}
 	data->workAvailable = (void*)ILibDuktape_GenericMarshal_MethodInvoke_Native(varCount-1, data->fptr, var);
 	data->lastError = (DWORD)GetLastError();
+	ILibDuktape_GenericMarshal_AsyncUnpin(data->pinned); data->pinned = NULL;
 
 	ILibChain_RunOnMicrostackThread(data->chain, ILibDuktape_GenericMarshal_MethodInvokeAsync_Done_chain, data);
 }
@@ -1615,6 +1738,8 @@ duk_ret_t ILibDuktape_GenericMarshal_MethodInvokeAsync(duk_context *ctx)
 			return(ILibDuktape_Error(ctx, "INVALID Parameter"));
 		}
 	}
+
+	data->pinned = ILibDuktape_GenericMarshal_AsyncPin(ctx, parms);
 
 #ifdef WIN32
 	if (data->waitingForResult == WAITING_FOR_RESULT__DISPATCHER)
