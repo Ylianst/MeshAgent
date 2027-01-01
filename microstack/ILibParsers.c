@@ -7882,6 +7882,8 @@ ILibLifeTime_Token ILibLifeTime_AddEx4(void *LifetimeMonitorObject, void *data, 
 	{
 		while (node != NULL)
 		{
+			// The timer list is damaged, see ILibLifeTime_Check()
+			if (!ILibMemory_CanaryOK(node)) { ILIBCRITICALEXITMSG(254, "Microstack: the timer list is damaged, ending the process"); }
 			if ((temp = (struct LifeTimeMonitorData*)ILibLinkedList_GetDataFromNode(node)) != NULL && ILibMemory_CanaryOK(temp))
 			{
 				if (ltms->ExpirationTick < temp->ExpirationTick)
@@ -7971,10 +7973,13 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 	node = ILibLinkedList_GetNode_Head(LifeTimeMonitor->ObjectList);
 	while (node != NULL)
 	{
+		// A linked node that fails its memory check means the timer list is damaged.
+		// The timers behind it cannot be reached anymore, so only a restart brings them back.
+		if (!ILibMemory_CanaryOK(node)) { ILIBCRITICALEXITMSG(254, "Microstack: the timer list is damaged, ending the process"); }
 		if ((Temp = (struct LifeTimeMonitorData*)ILibLinkedList_GetDataFromNode(node)) == NULL || ILibMemory_CanaryOK(Temp)==0)
 		{
-			node = ILibLinkedList_Remove(node);
-			continue;
+			// A timer with damaged memory cannot run and cannot be named, so it may be the reconnect timer
+			ILIBCRITICALEXITMSG(254, "Microstack: the memory of a timer is damaged, ending the process");
 		}
 		if (Temp->ExpirationTick == 0 || Temp->ExpirationTick < CurrentTick)
 		{
@@ -7993,8 +7998,11 @@ void ILibLifeTime_Check(void *LifeTimeMonitorObject, fd_set *readset, fd_set *wr
 	// Iterate through all the triggers that we need to fire
 	//
 	node = ILibQueue_DeQueue(EventQueue);
-	while (node != NULL && ILibMemory_CanaryOK(node))
+	while (node != NULL)
 	{
+		// A timer with damaged memory cannot run and cannot be named, so it may be the reconnect timer
+		if (!ILibMemory_CanaryOK(node)) { ILIBCRITICALEXITMSG(254, "Microstack: the memory of a timer is damaged, ending the process"); }
+
 		// Trigger the callback
 		EVT = (struct LifeTimeMonitorData*)node;
 		LifeTimeMonitor->CurrentTriggeredMetaData = EVT->metadata;
